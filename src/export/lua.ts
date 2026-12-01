@@ -10,62 +10,80 @@ function luaString(s: string): string {
   return `"${escaped}"`;
 }
 
-function luaField(key: string, value: string | number | null): string | null {
-  if (value === null) return null;
+function luaField(key: string, value: string | number | boolean | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "boolean") return value ? `${key} = true` : null;
   return `${key} = ${typeof value === "number" ? String(value) : luaString(value)}`;
 }
 
-function why(p: Prediction): string | null {
-  const top = p.drivers[0];
-  if (!top) return null;
-  // Bei der KI steht der Treiber schon als Event-Zeile im Tooltip
-  return p.source === "ai" ? top.reason : `${top.chain}: ${top.reason}`;
+const fields = (list: Array<string | null>) => list.filter((f): f is string => f !== null).join(", ");
+
+export interface AddonMeta {
+  realm: string;
+  /** ms */
+  generatedAt: number;
+  /** Mindest-Gewinn nach AH-Gebühr und pro Stück, damit das Addon genauso rechnet */
+  margin: number;
+  minProfit: number;
+  ahCut: number;
 }
 
 /**
- * Erzeugt die Data.lua fürs Addon. Der Companion legt sie in den Addon-Ordner,
- * das Addon liest danach die globale Tabelle WAHP_DATA.
+ * Erzeugt die Data.lua fürs Addon (Version 2: ein Eintrag pro Item mit Schwellen). Das
+ * Addon vergleicht die Schwellen mit seinem eigenen, frischen Scan und weiß so sofort
+ * nach dem Scannen, was sich jetzt zu kaufen oder zu verkaufen lohnt. Preise in Kupfer.
  */
-export function toAddonLua(predictions: Prediction[], meta: { realm: string; generatedAt: number }): string {
-  const byItem = new Map<number, Prediction[]>();
-  for (const p of predictions) {
-    const list = byItem.get(p.itemId);
-    if (list) list.push(p);
-    else byItem.set(p.itemId, [p]);
-  }
-
+export function toAddonLua(signals: Prediction[], meta: AddonMeta): string {
+  const scannedAt = Math.max(0, ...signals.map((p) => p.market?.scannedAt ?? 0));
   const lines = [
     "-- Automatisch generiert vom wow-ah-prediction Server. Nicht von Hand bearbeiten.",
     "WAHP_DATA = {",
-    "  version = 1,",
+    "  version = 2,",
     `  realm = ${luaString(meta.realm)},`,
     `  generatedAt = ${Math.floor(meta.generatedAt / 1000)},`,
+    `  scannedAt = ${Math.floor(scannedAt / 1000)},`,
+    `  margin = ${meta.margin}, minProfit = ${meta.minProfit}, ahCut = ${meta.ahCut},`,
     "  items = {",
   ];
-  for (const [itemId, preds] of byItem) {
-    lines.push(`    [${itemId}] = {`);
-    for (const p of preds) {
-      const fields = [
-        luaField("action", p.action),
-        luaField("name", p.itemName),
-        luaField("event", p.eventName),
-        luaField("eventDate", p.eventDate),
-        luaField("impact", p.impact),
-        luaField("confidence", p.confidence),
-        luaField("netUpside", p.netUpside),
-        luaField("current", p.currentPrice),
-        luaField("peak", p.expectedPeakPrice),
-        luaField("buyUntil", p.buyUntil),
-        luaField("sellFrom", p.sellFrom),
-        luaField("sellTo", p.sellTo),
-        luaField("src", p.source),
-        luaField("cat", p.category ?? null),
-        luaField("uses", p.uses?.length ? p.uses.slice(0, 3).join(" · ") : null),
-        luaField("why", why(p)),
-      ].filter((f): f is string => f !== null);
-      lines.push(`      { ${fields.join(", ")} },`);
-    }
-    lines.push("    },");
+  for (const p of signals) {
+    const m = p.market;
+    if (!m) continue;
+    const ai = p.forecast
+      ? `ai = { ${fields([
+          luaField("change", p.forecast.change),
+          luaField("conf", p.forecast.confidence),
+          luaField("event", p.forecast.event || null),
+          luaField("why", p.forecast.reason),
+          luaField("src", p.forecast.source),
+          luaField("buyBy", p.buyUntil),
+          luaField("sellFrom", p.sellFrom),
+          luaField("sellTo", p.sellTo),
+        ])} }`
+      : null;
+    const entry = fields([
+      luaField("name", p.itemName),
+      luaField("cat", p.category ?? null),
+      luaField("uses", p.uses?.length ? p.uses.slice(0, 3).join(" · ") : null),
+      luaField("action", p.action === "watch" ? null : p.action),
+      luaField("reason", m.reason),
+      luaField("now", p.currentPrice),
+      luaField("normal", m.normal),
+      luaField("buy", m.buyBelow),
+      luaField("sell", m.sellAbove),
+      luaField("invest", m.investBelow),
+      luaField("target", m.target),
+      luaField("profit", m.profit),
+      luaField("conf", p.confidence),
+      luaField("days", m.days),
+      luaField("trend", m.trend),
+      luaField("qty", m.quantity),
+      luaField("usualQty", m.usualQty),
+      luaField("thin", m.thin),
+      luaField("noBuy", m.noBuy),
+      luaField("vendor", m.vendorSell),
+      ai,
+    ]);
+    lines.push(`    [${p.itemId}] = { ${entry} },`);
   }
   lines.push("  },", "}", "");
   return lines.join("\n");

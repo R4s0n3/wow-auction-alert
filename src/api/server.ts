@@ -3,7 +3,7 @@ import type { Config } from "../config.ts";
 import type { Repo, ScanItem } from "../db/repo.ts";
 import { curveFor, windowsFor } from "../engine/curve.ts";
 import type { Action } from "../engine/predict.ts";
-import { predictionsFor } from "../engine/run.ts";
+import { predictionsFor, signalsFor } from "../engine/run.ts";
 import { toAddonLua } from "../export/lua.ts";
 import type { Knowledge } from "../knowledge/types.ts";
 import type { LiveHub } from "../live/hub.ts";
@@ -22,7 +22,7 @@ export interface AppContext {
 }
 
 const REALM_RE = /^[a-z0-9][a-z0-9-]{0,63}$/i;
-const ACTIONS = new Set<Action>(["buy", "hold", "sell", "avoid", "watch"]);
+const ACTIONS = new Set<Action>(["buy", "hold", "sell", "avoid", "watch", "invest"]);
 const MAX_SCAN_ITEMS = 50_000;
 const DIRECTIONS = new Set(["up", "down", "flat"]);
 
@@ -146,6 +146,19 @@ export function startServer(ctx: AppContext, port = ctx.config.port) {
         },
       },
 
+      // Handelssignale: was sich jetzt lohnt (kaufen, verkaufen, investieren), mit Schwellen
+      "/signals": {
+        GET: (req) => {
+          if (!canRead(req, ctx.config)) return denied();
+          const realm = realmOf(req);
+          if (!realm) return error(400, "realm ist ungültig");
+          const action = new URL(req.url).searchParams.get("action");
+          if (action !== null && !ACTIONS.has(action as Action)) return error(400, "action ist ungültig");
+          const signals = signalsFor(ctx, realm, now()).filter((p) => (action ? p.action === action : p.action !== "watch"));
+          return Response.json({ realm, generatedAt: new Date(now()).toISOString(), signals });
+        },
+      },
+
       "/items/:id/predictions": {
         GET: (req) => {
           if (!canRead(req, ctx.config)) return denied();
@@ -224,7 +237,8 @@ export function startServer(ctx: AppContext, port = ctx.config.port) {
           const realm = realmOf(req);
           if (!realm) return error(400, "realm ist ungültig");
           const t = now();
-          return new Response(toAddonLua(predictionsFor(ctx, realm, t), { realm, generatedAt: t }), {
+          const meta = { realm, generatedAt: t, margin: ctx.config.tradeMargin, minProfit: ctx.config.tradeMinProfit, ahCut: ctx.config.ahCut };
+          return new Response(toAddonLua(signalsFor(ctx, realm, t), meta), {
             headers: { "content-type": "text/x-lua; charset=utf-8" },
           });
         },

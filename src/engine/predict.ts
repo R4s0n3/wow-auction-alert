@@ -1,9 +1,15 @@
 import type { CategoryKey } from "../categories.ts";
 import type { Knowledge } from "../knowledge/types.ts";
+import type { NoBuy } from "./market.ts";
 import { curveAt, curveFor, DAY_MS, eventStartMs, windowsFor } from "./curve.ts";
 import { computeDemand } from "./demand.ts";
 
-export type Action = "buy" | "hold" | "sell" | "avoid" | "watch";
+/**
+ * Prognosen (Regeln, KI): buy/hold/sell/avoid/watch über Tage bis Wochen.
+ * Handelssignale (market): buy = jetzt billig, sell = jetzt teuer, invest = vor einem
+ * Event kaufen, watch = gerade nichts zu tun.
+ */
+export type Action = "buy" | "hold" | "sell" | "avoid" | "watch" | "invest";
 
 export interface PriceStats {
   /** Median des Mindest-Buyouts in Kupfer */
@@ -25,9 +31,55 @@ export interface PredictOptions {
   ahCut: number;
 }
 
-export interface Prediction {
-  /** rules = Handregeln aus knowledge/, ai = KI-Analyse mit Websuche */
+/** Marktlage eines Handelssignals, Preise in Kupfer pro Stück */
+export interface MarketInfo {
+  /** Normalpreis der letzten Tage (jüngere zählen mehr), nach Händlergrenzen */
+  normal: number;
+  /** Tage mit Scans, auf denen der Normalpreis beruht */
+  days: number;
+  /** Letzte 3 Scan-Tage gegen die davor, -0.3 = um 30 % gefallen */
+  trend: number | null;
+  /** Kaufen bis: Wiederverkauf zum Normalpreis bringt genug Gewinn */
+  buyBelow: number | null;
+  /** Verkaufen ab */
+  sellAbove: number;
+  /** Investieren bis: Kauf jetzt bringt am Ziel der Prognose genug Gewinn */
+  investBelow: number | null;
+  /** Warum es kein Kaufen gibt: fällt seit Tagen, Prognose erwartet Verfall, zu billig */
+  noBuy: NoBuy | null;
+  /** Ziel der Prognose am heutigen Preisniveau */
+  target: number | null;
+  /** Händler zahlt so viel / verkauft es für so viel (nur Händlerware) */
+  vendorSell: number | null;
+  vendorBuy: number | null;
+  nowMin: number;
+  quantity: number;
+  /** Übliche Menge im AH; deutlich weniger = dünnes Angebot */
+  usualQty: number;
+  thin: boolean;
+  scannedAt: number;
+  /** Gewinn pro Stück für die Aktion (Kaufen: nach Wiederverkauf, Verkaufen: mehr als normal) */
+  profit: number | null;
+  /**
+   * Warum die Aktion: dip = billig, spike = teuer, thin = kaum Angebot (teurer einstellen),
+   * drop = Prognose erwartet Verfall, peak = Event läuft, event = vor dem Event investieren
+   */
+  reason: "dip" | "spike" | "thin" | "drop" | "peak" | "event" | null;
+}
+
+/** Die Prognose hinter einem Handelssignal */
+export interface ForecastInfo {
   source: "rules" | "ai";
+  /** Erwartete Änderung, -0.3 = 30 % Verfall */
+  change: number;
+  confidence: number;
+  event: string;
+  reason: string | null;
+}
+
+export interface Prediction {
+  /** rules = Handregeln aus knowledge/, ai = KI-Analyse, market = Handelssignal aus Preisen und Prognose */
+  source: "rules" | "ai" | "market";
   realm: string;
   itemId: number;
   itemName: string;
@@ -55,6 +107,9 @@ export interface Prediction {
   category?: CategoryKey;
   /** Welche Verfügungen und Kisten der Handwerks-Fraktion das Item verlangen */
   uses?: string[];
+  /** Nur bei Handelssignalen */
+  market?: MarketInfo;
+  forecast?: ForecastInfo;
 }
 
 const CURRENT_WINDOW_MS = 2 * DAY_MS;
@@ -62,7 +117,7 @@ const BASELINE_WINDOW_MS = 7 * DAY_MS;
 const MIN_BASELINE_SAMPLES = 3;
 const MAX_DRIVERS = 3;
 
-const ACTION_ORDER: Record<Action, number> = { sell: 0, buy: 1, hold: 2, avoid: 3, watch: 4 };
+const ACTION_ORDER: Record<Action, number> = { sell: 0, buy: 1, invest: 2, hold: 3, avoid: 4, watch: 5 };
 
 export const byActionThenUpside = (a: Prediction, b: Prediction): number =>
   ACTION_ORDER[a.action] - ACTION_ORDER[b.action] || b.netUpside - a.netUpside;

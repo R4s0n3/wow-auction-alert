@@ -141,10 +141,13 @@ export async function runAnalysis(deps: AnalyzeDeps, opts: AnalyzeOptions): Prom
   // Kategorie und Verwendung bei der Handwerks-Fraktion, für Auswahl und Prompt
   const facts = repo.itemFacts(market.map((i) => i.itemId));
   const needs = repo.factionNeeds();
+  const vendors = repo.vendorPrices();
   for (const i of market) {
     const f = facts.get(i.itemId);
     i.uses = needs.get(i.itemId);
     i.kind = categorize({ name: i.name, classId: f?.classId ?? null, whKind: f?.whKind ?? null });
+    i.vendorSell = vendors.get(i.itemId)?.sell ?? null;
+    i.vendorBuy = vendors.get(i.itemId)?.buy ?? null;
   }
   const existing = new Map(repo.assessments(opts.realm).map((a) => [a.itemId, a]));
   // --redo up,down: nur Items neu bewerten, deren letzte Bewertung so lautet

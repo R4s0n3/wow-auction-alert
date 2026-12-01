@@ -2,14 +2,23 @@
 
 # wow-ah-prediction
 
-AH-Prognosen für **WoW Forever**. Claude recherchiert im Netz, was in den nächsten Wochen kommt
-(Raids, Patches, Berufe, Marktberichte), und bewertet danach jedes Item aus deinen AH-Scans:
-steigt, fällt oder bleibt gleich, um wie viel, wie sicher, und wann man kaufen oder verkaufen sollte.
+Handelssignale fürs Auktionshaus von **WoW Forever**: was sich **jetzt** zu kaufen oder zu
+verkaufen lohnt, mit ordentlichem Gewinn nach AH-Gebühr. Grundlage sind deine AH-Scans (Normalpreis
+der letzten Tage), Händlerpreise von Wowhead und eine KI, die recherchiert, was in den nächsten
+Wochen kommt (Raids, Patches, Berufe) und wohin sich jeder Preis bewegt.
 
 ```
-AH-Scan (alle Items) ─► Recherche mit Websuche ─► Bewertung pro Item ─► kaufen / halten / verkaufen
-                         Lagebericht + Quellen      40 Items pro Anfrage    Tooltip, Discord, /stream
+AH-Scans ─► Normalpreis pro Item ─┐
+Wowhead  ─► Händlerpreise ────────┼─► Kaufen bis / Verkaufen ab / Investieren bis ─► Addon, Discord, Website
+KI       ─► Prognose pro Item ────┘
 ```
+
+- **Kaufen:** jetzt deutlich unter dem Normalpreis. Zum Normalpreis wieder eingestellt bleiben nach
+  5 % AH-Gebühr mindestens `TRADE_MARGIN` (20 %) und `TRADE_MIN_PROFIT` (5s) pro Stück.
+- **Verkaufen:** jetzt deutlich über dem Normalpreis, oder die KI erwartet einen Verfall vom
+  heutigen Preis aus.
+- **Investieren:** die KI erwartet einen Anstieg (z. B. vor einem Raid), ein Kauf jetzt bringt am
+  Ziel genug Gewinn.
 
 Ohne API-Key läuft der Server mit Handregeln aus `knowledge/forever/` (Event-Kalender,
 Bedarfsregeln, Rezeptgraph). Sobald die KI ein Item bewertet hat, zählt ihre Bewertung.
@@ -27,8 +36,10 @@ Bedarfsregeln, Rezeptgraph). Sobald die KI ein Item bewertet hat, zählt ihre Be
 ```
 
 Addons haben im Spiel kein Netzwerk. WoW schreibt SavedVariables nur beim `/reload` oder Logout
-und liest Addon-Dateien nur beim Laden. Live sind deshalb nur Discord und `/stream`, im Spiel
-kommen neue Prognosen mit dem nächsten `/reload` an.
+und liest Addon-Dateien nur beim Laden. Deshalb schickt der Server dem Addon pro Item nur die
+**Schwellen** (Normalpreis, Kaufen bis, Verkaufen ab, Investieren bis). Das Addon vergleicht sie
+mit seinem **eigenen, frischen Scan**: Die Listen im Spiel stimmen sofort nach dem Scannen, ohne
+auf den Server zu warten.
 
 ## Server starten
 
@@ -71,10 +82,12 @@ Nur eine Instanz laufen lassen (SQLite). Den lokalen Server dann ausmachen, sons
 `addon/WowAhPrediction` in den AddOns-Ordner kopieren, z. B.
 `World of Warcraft\_forever_\Interface\AddOns\WowAhPrediction`.
 
+- `/wahp`: Fenster mit Verkaufen, Kaufen, Investieren und Taschen, Kategorien, Suche und Scan-Knopf
 - `/wahp scan`: Komplett-Scan, das Auktionshaus muss offen sein (Blizzard erlaubt das alle 15 Minuten)
-- `/wahp list`: Aktuelle Kauf- und Verkaufssignale im Chat
-- `/wahp status`: Alter der Prognose-Daten und letzter Scan
-- Tooltip: Empfehlung, Zeitfenster und Preise, mit Shift auch die Begründung
+- `/wahp list`: Was sich jetzt lohnt, im Chat
+- `/wahp status`: Alter der Daten und letzter Scan
+- Tooltip (auch im AH): Aktion und Gewinn pro Stück, jetzt und normal, „Kaufen bis / Verkaufen ab“,
+  mit Shift die Begründung
 
 Die TOC nutzt `## Interface: 16001` (Forever-Beta 1.60.1). Wenn das Addon als veraltet gilt:
 im Spiel `/dump select(4, GetBuildInfo())` und die Zahl in der TOC anpassen.
@@ -170,7 +183,8 @@ OpenRouter spricht das Anthropic-Format (`/api/v1/messages`), der Code bleibt de
 | Methode | Pfad | Zweck |
 |---|---|---|
 | GET | `/health` | Lebenszeichen für den Health Check, immer ohne Token |
-| GET | `/predictions?realm=eu&action=buy` | Alle aktuellen Prognosen, optional nach Aktion gefiltert |
+| GET | `/signals?realm=eu&action=buy` | Handelssignale: was sich jetzt lohnt (buy, sell, invest), mit Schwellen |
+| GET | `/predictions?realm=eu&action=buy` | Die Prognosen dahinter (KI und Handregeln), optional nach Aktion gefiltert |
 | GET | `/items/:id/predictions?realm=eu` | Prognosen für ein Item |
 | GET | `/events` | Events mit Status und Kauf-/Verkaufsfenstern |
 | GET | `/assessments?realm=eu&direction=up` | KI-Bewertungen pro Item (up, down, flat) |
@@ -191,8 +205,8 @@ verwendet, damit ein einzelnes verramschtes Angebot die Prognose nicht verzerrt.
               "name": "Pestblüte", "quality": 1, "category": "Handwerkswaren/Kräuter" }] }
 ```
 
-Alerts gehen raus, wenn eine Empfehlung auf **kaufen** oder **verkaufen** wechselt: per SSE und,
-falls `DISCORD_WEBHOOK_URL` gesetzt ist, auch in Discord. Die Engine läuft alle
+Alerts gehen raus, wenn ein Item auf **jetzt kaufen** oder **jetzt verkaufen** springt: per SSE und,
+falls `DISCORD_WEBHOOK_URL` gesetzt ist, auch in Discord (nur der Fokus). Die Engine läuft alle
 `ENGINE_INTERVAL_MIN` Minuten und direkt nach jedem Scan-Upload.
 
 ## Wissensbasis pflegen (Handregeln)
@@ -211,7 +225,29 @@ dahinter rechnet die Engine selbst aus.
 > Item-IDs und Rezepte sind aktuell Classic-1.12-Daten und noch nicht gegen Forever geprüft.
 > Ungeprüfte Rezepte senken die angezeigte Sicherheit automatisch.
 
+## Wie die Handelssignale rechnen
+
+`src/engine/market.ts`, das Addon rechnet mit seinem eigenen Scan genauso.
+
+- **Normalpreis:** gewichteter Median der Tageswerte aus den letzten 14 Tagen vor dem neuesten Scan
+  (Preis = Ø der günstigsten 15 %). Jüngere Tage zählen mehr (Halbwertszeit 3 Tage), kein Tag mehr
+  als 40 %. Tage mit kaum Angebot (unter 25 % der üblichen Menge) zählen fast nicht. Mindestens 3 Tage.
+- **Kaufen bis:** Wiederverkauf zum Normalpreis bringt nach Gebühr `TRADE_MARGIN` und
+  `TRADE_MIN_PROFIT`. Kein Kaufen, wenn der Preis seit Tagen fällt (letzte 3 Tage 15 % unter den
+  Tagen davor) oder die Prognose einen Verfall erwartet: kein Griff ins fallende Messer.
+- **Verkaufen ab:** 20 % über normal. Erwartet die Prognose einen Verfall, reicht es, wenn er vom
+  heutigen Preis aus noch kommt; ist er schon da, gibt es kein Verkaufssignal mehr. Erwartet sie einen
+  Anstieg, erst ab ihrem Ziel. Gerechnet wird höchstens mit dem Doppelten vom Normalpreis, bei kaum
+  Angebot mit dem 1,5-Fachen: Mondpreise nach einem leergekauften Markt bezahlt keiner.
+- **Investieren bis:** Die Prognose (relativ zum heutigen Normalpreis) bringt am Ziel nach Gebühr
+  `TRADE_MARGIN` und `TRADE_MIN_PROFIT`, und die Kauffrist ist noch nicht vorbei.
+- **Händlerpreise** (Wowhead): Was der Händler zahlt, ist die Untergrenze. Ein AH-Verkauf muss nach
+  Gebühr mehr bringen. Was ein Händler verkauft, deckelt Prognosen, aber nur wenn sich der Markt
+  daran hält (sonst ist der Händler begrenzt oder will Ruf oder eine Sonderwährung).
+
 ## Wie die Prognose rechnet
+
+Die Prognosen fließen in die Handelssignale ein (siehe oben), allein ergeben sie keine Empfehlung mehr.
 
 **KI-Bewertung:** Aus „steigt um 50 % bis zum 8.12., 60 % sicher“ wird *kaufen*, wenn der
 Gewinn nach 5 % AH-Gebühr mindestens `MIN_UPSIDE` beträgt und die Sicherheit mindestens

@@ -1,7 +1,8 @@
 local _, ns = ...
 
--- Fenster mit drei Listen (Verkaufen, Kaufen, was du in den Taschen hast), Suche,
--- Details mit Begründung und Wowhead-Link, und dem Scan-Knopf. Nach einem Scan
+-- Fenster mit vier Listen (jetzt verkaufen, jetzt kaufen, vor einem Event investieren,
+-- was du in den Taschen hast), Suche, Details mit Begründung und Wowhead-Link, und dem
+-- Scan-Knopf. Die Listen rechnet das Addon selbst mit dem neuesten Scan. Nach einem Scan
 -- über den Knopf lädt das Fenster nach kurzem Countdown neu, damit WoW die Daten
 -- speichert und der Companion sie hochladen kann.
 --
@@ -23,9 +24,10 @@ local H = -WHY_TOP + WHY_HEIGHT + 6 + LINK_H + LINK_BOTTOM
 local RELOAD_DELAY = 3
 local QUESTION_MARK = 134400 -- INV_Misc_QuestionMark
 local TABS = {
-  { key = "sell", label = "Verkaufen", color = "ffff5544" },
-  { key = "buy", label = "Kaufen", color = "ff33dd55" },
-  { key = "bags", label = "Taschen", color = "ffffd100" },
+  { key = "sell", label = "Verkaufen", color = "ffff5544", width = 94 },
+  { key = "buy", label = "Kaufen", color = "ff33dd55", width = 78 },
+  { key = "invest", label = "Investieren", color = "ff5aa9ff", width = 100 },
+  { key = "bags", label = "Taschen", color = "ffffd100", width = 82 },
 }
 
 local state = { tab = "sell", cat = "focus", query = "", selected = nil, list = {}, countdown = nil, reloadPending = false, progress = nil }
@@ -77,32 +79,42 @@ function ns.coins(copper)
   return ns.coinString(copper)
 end
 
--- Großes Badge rechts: +42 % grün, -30 % rot, Peak gelb, sonst die Aktion
-function ns.changeText(p)
-  if p.action == "buy" then return ("|cff33dd55+%d %%|r"):format(math.floor((p.netUpside or 0) * 100 + 0.5)) end
-  if (p.impact or 0) < 0 and (p.action == "sell" or p.action == "avoid") then
-    return ("|cffff5544-%d %%|r"):format(math.floor(-(p.impact or 0) * 100 + 0.5))
-  end
-  if p.action == "sell" then return "|cffffcc33Peak|r" end
-  return ns.colored(p.action)
+local function pct(x)
+  return math.floor(math.abs(x or 0) * 100 + 0.5)
 end
 
--- Zweite Zeile: Preis jetzt » Ziel, Frist, Anzahl in den Taschen
-function ns.rowDetail(p, count)
+-- Großes Badge rechts: billig grün (-25 %), teuer rot (+38 %), Investieren blau (+21 %),
+-- ohne Aktion grau der Abstand zum Normalpreis
+function ns.changeText(r)
+  local e = r.e
+  local reason = ns.reasonOf(r)
+  if reason == "dip" then return ("|cff33dd55-%d %%|r"):format(pct(r.vs)) end
+  if reason == "spike" or reason == "thin" then return ("|cffff5544+%d %%|r"):format(pct(r.vs)) end
+  if reason == "drop" then return ("|cffff5544KI -%d %%|r"):format(pct(e.ai.change)) end
+  if reason == "peak" then return "|cffff5544Hoch|r" end
+  if reason == "event" then return ("|cff5aa9ff+%d %%|r"):format(pct((e.target or e.normal) / e.normal - 1)) end
+  if r.vs then return ("|cff888888%s%d %%|r"):format(r.vs >= 0 and "+" or "-", pct(r.vs)) end
+  return ""
+end
+
+-- Zweite Zeile: Preis jetzt » wohin (Kaufen: Normalpreis, Investieren: Ziel), Gewinn pro
+-- Stück, Frist, Anzahl in den Taschen
+function ns.rowDetail(r, count)
+  local e = r.e
   local parts = {}
-  if p.current then
-    if p.peak and not (p.action == "sell" and (p.impact or 0) >= 0) then
-      parts[#parts + 1] = ns.coins(p.current) .. "  |cff888888»|r  " .. ns.coins(p.peak)
-    else
-      parts[#parts + 1] = ns.coins(p.current)
-    end
+  local reason = ns.reasonOf(r)
+  local now = r.price and ns.coins(r.price) or "|cff888888nicht im AH|r"
+  if reason == "dip" then
+    parts[#parts + 1] = now .. "  |cff888888»|r  " .. ns.coins(e.normal)
+  elseif reason == "event" or reason == "drop" then
+    parts[#parts + 1] = now .. "  |cff888888»|r  " .. ns.coins(e.target or e.normal)
+  else
+    parts[#parts + 1] = now .. "  |cff888888sonst|r " .. ns.coins(e.normal)
   end
-  local deadline = (p.action == "buy" and p.buyUntil) or (p.action ~= "buy" and p.sellTo) or nil
-  if deadline then
-    parts[#parts + 1] = "|cffaaaaaabis " .. ns.shortDate(deadline) .. "|r"
-  elseif p.action == "sell" then
-    parts[#parts + 1] = "|cffaaaaaajetzt|r"
-  end
+  local gain = ns.profitText(r)
+  if gain ~= "" then parts[#parts + 1] = gain end
+  if reason == "event" and e.ai and e.ai.buyBy then parts[#parts + 1] = "|cffaaaaaabis " .. ns.shortDate(e.ai.buyBy) .. "|r" end
+  if reason == "thin" then parts[#parts + 1] = "|cffaaaaaakaum Angebot|r" end
   if count then parts[#parts + 1] = ("|cffffd100%dx|r"):format(count) end
   return table.concat(parts, "    ")
 end
@@ -163,29 +175,35 @@ end
 
 local function selected()
   local id = state.selected
-  local preds = id and ns.predictionsFor(id)
-  return preds and preds[1] and { itemId = id, p = preds[1] } or nil
+  local e = id and ns.entry(id)
+  if not e then return nil end
+  local r = ns.evaluate(id, e, ns.freshScan())
+  local count = ns.itemCount(id)
+  r.count = count > 0 and count or nil
+  return r
 end
 
 local function fillRow(row, r)
-  local p = r.p
+  local e = r.e
   row.itemId = r.itemId
   row.icon:SetTexture(itemIcon(r.itemId))
-  row.name:SetText(qualityHex(qualityOf(r.itemId)) .. (p.name or ("Item " .. r.itemId)) .. "|r" .. ns.usesTag(p) .. (p.src == "ai" and "  |cff777777KI|r" or ""))
-  row.badge:SetText(ns.changeText(p))
-  row.sub:SetText(ns.rowDetail(p, r.count))
-  row.conf:SetValue(p.confidence)
+  row.name:SetText(qualityHex(qualityOf(r.itemId)) .. (e.name or ("Item " .. r.itemId)) .. "|r" .. ns.usesTag(e) .. (e.ai and e.ai.src == "ai" and "  |cff777777KI|r" or ""))
+  row.badge:SetText(ns.changeText(r))
+  row.sub:SetText(ns.rowDetail(r, r.count))
+  row.conf:SetValue(e.conf)
   if row.selected then
     if state.selected == r.itemId then row.selected:Show() else row.selected:Hide() end
   end
 end
 
 local function emptyText()
-  if not WAHP_DATA or not WAHP_DATA.items then return "Noch keine Prognosen geladen. Läuft der Companion?" end
+  if not WAHP_DATA or not WAHP_DATA.items then return "Noch keine Daten geladen. Läuft der Companion?" end
+  if WAHP_DATA.version ~= 2 then return "Data.lua ist veraltet. Companion neu starten, dann /reload." end
   if state.query ~= "" then return "Nichts gefunden für \"" .. state.query .. "\"." end
-  if state.tab == "bags" then return "Nichts mit Prognose in deinen Taschen oder auf der Bank." end
-  if state.cat ~= "all" then return "Nichts in dieser Kategorie. Probier \"Alle\"." end
-  return "Gerade keine Signale."
+  if state.tab == "bags" then return "Nichts davon in deinen Taschen oder auf der Bank." end
+  if state.cat ~= "all" then return "Gerade nichts in dieser Kategorie. Probier \"Alle\"." end
+  if state.tab == "invest" then return "Gerade nichts, wofür sich Vorkaufen lohnt." end
+  return "Gerade nichts mit genug Gewinn."
 end
 
 -- Aktualisieren -----------------------------------------------------------------
@@ -196,10 +214,10 @@ function ui.updateFooter()
   local data = WAHP_DATA
   if data and data.generatedAt then
     local age = ns.dataAgeHours() or 0
-    local text = "Prognosen " .. date("%d.%m. %H:%M", data.generatedAt)
+    local text = "Daten " .. date("%d.%m. %H:%M", data.generatedAt)
     parts[#parts + 1] = age > ns.STALE_HOURS and ("|cffff6666" .. text .. "|r") or text
   else
-    parts[#parts + 1] = "|cffff6666Keine Prognosen geladen|r"
+    parts[#parts + 1] = "|cffff6666Keine Daten geladen|r"
   end
   local scans = WAHP_DB and WAHP_DB.scans or {}
   local last = scans[#scans]
@@ -244,40 +262,33 @@ function ui.updateDetails()
     d.full = nil
     return
   end
-  local p = r.p
+  local e = r.e
   d.hint:Hide()
   for _, k in ipairs(parts) do d[k]:Show() end
   for i = 1, 5 do d.conf[i]:Show() end
   d.icon:SetTexture(itemIcon(r.itemId))
-  d.name:SetText(qualityHex(qualityOf(r.itemId)) .. (p.name or ("Item " .. r.itemId)) .. "|r")
-  d.change:SetText(ns.colored(p.action) .. "   " .. ns.changeText(p) .. ("   |cffaaaaaa%d %% sicher|r"):format(math.floor((p.confidence or 0) * 100 + 0.5)))
-  d.prices:SetText(ns.rowDetail(p, r.count or (ns.itemCount(r.itemId) > 0 and ns.itemCount(r.itemId) or nil)))
-  -- Event und "Verlangt von" sind kurz und stehen oben, die lange Begründung zuletzt:
+  d.name:SetText(qualityHex(qualityOf(r.itemId)) .. (e.name or ("Item " .. r.itemId)) .. "|r")
+  d.change:SetText(ns.colored(r.action or "watch") .. "   " .. ns.changeText(r) .. ("   |cffaaaaaa%d %% sicher|r"):format(math.floor((e.conf or 0) * 100 + 0.5)))
+  d.prices:SetText(ns.rowDetail(r, r.count))
+  -- Kurzes zuerst (Schwellen, Prognose, "Verlangt von"), die Begründung zuletzt:
   -- Wird etwas abgeschnitten, dann nur deren Ende.
-  local event = (p.src == "ai" and "KI: " or "") .. (p.event or "")
   d.full = {}
-  if event ~= "" then d.full[#d.full + 1] = { event, 1, 0.82, 0, "|cffffd100" } end
-  if p.uses then d.full[#d.full + 1] = { "Verlangt von: " .. p.uses, 0.88, 0.64, 0.35, "|cffe0a25a" } end
-  if p.why then d.full[#d.full + 1] = { p.why, 1, 1, 1 } end
+  local limits = ns.thresholdText(e)
+  if limits ~= "" then d.full[#d.full + 1] = { limits, 1, 0.82, 0, "|cffffd100" } end
+  if e.ai and e.ai.event then d.full[#d.full + 1] = { (e.ai.src == "ai" and "KI: " or "Prognose: ") .. e.ai.event, 0.75, 0.75, 0.75, "|cffbfbfbf" } end
+  if e.uses then d.full[#d.full + 1] = { "Verlangt von: " .. e.uses, 0.88, 0.64, 0.35, "|cffe0a25a" } end
+  d.full[#d.full + 1] = { ns.explain(r), 1, 1, 1 }
   local lines = {}
   for i, l in ipairs(d.full) do lines[i] = l[5] and (l[5] .. l[1] .. "|r") or l[1] end
   d.why:SetText(table.concat(lines, "\n"))
-  d.conf:SetValue(p.confidence)
+  d.conf:SetValue(e.conf)
   d.link:SetText(ns.wowheadUrl(r.itemId))
   d.link:SetCursorPosition(0)
 end
 
-function ui.refresh()
+-- Nur die Zeilen neu füllen (beim Blättern), die Liste bleibt
+function ui.redraw()
   if not f or not f:IsShown() then return end
-  local cats = ns.categoryFilter(state.cat)
-  state.list = ns.collect(state.tab, state.query, cats)
-  for _, t in ipairs(TABS) do
-    t.button:SetText(("|c%s%s|r  %d"):format(t.color, t.label, #ns.collect(t.key, state.query, cats)))
-    if t.key == state.tab then t.button:LockHighlight() else t.button:UnlockHighlight() end
-  end
-  for key, b in pairs(ui.catButtons) do
-    if key == state.cat then b:LockHighlight() else b:UnlockHighlight() end
-  end
   FauxScrollFrame_Update(ui.scroll, #state.list, ROWS, ROW_H)
   local offset = FauxScrollFrame_GetOffset(ui.scroll)
   for i, row in ipairs(ui.rows) do
@@ -290,6 +301,22 @@ function ui.refresh()
       row:Hide()
     end
   end
+end
+
+-- Listen neu rechnen (neue Daten, anderer Tab, Suche, Kategorie) und alles neu zeichnen
+function ui.refresh()
+  if not f or not f:IsShown() then return end
+  local cats = ns.categoryFilter(state.cat)
+  state.list = ns.collect(state.tab, state.query, cats)
+  for _, t in ipairs(TABS) do
+    local n = t.key == state.tab and #state.list or #ns.collect(t.key, state.query, cats)
+    t.button:SetText(("|c%s%s|r  %d"):format(t.color, t.label, n))
+    if t.key == state.tab then t.button:LockHighlight() else t.button:UnlockHighlight() end
+  end
+  for key, b in pairs(ui.catButtons) do
+    if key == state.cat then b:LockHighlight() else b:UnlockHighlight() end
+  end
+  ui.redraw()
   ui.empty:SetText(#state.list == 0 and emptyText() or "")
   ui.updateDetails()
   ui.updateFooter()
@@ -354,7 +381,7 @@ local function build()
   local prev
   for _, t in ipairs(TABS) do
     local b = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    b:SetSize(118, 24)
+    b:SetSize(t.width, 24)
     if prev then b:SetPoint("LEFT", prev, "RIGHT", 4, 0) else b:SetPoint("TOPLEFT", 12, -38) end
     b:SetScript("OnClick", function() ui.setTab(t.key) end)
     t.button = b
@@ -363,7 +390,7 @@ local function build()
 
   -- Suche
   local search = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
-  search:SetSize(96, 20)
+  search:SetSize(72, 20)
   search:SetPoint("LEFT", prev, "RIGHT", 12, 0)
   search:SetAutoFocus(false)
   local placeholder = search:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
@@ -396,7 +423,7 @@ local function build()
   scroll:SetPoint("TOPLEFT", 10, LIST_TOP)
   scroll:SetSize(W - 40, ROWS * ROW_H)
   scroll:SetScript("OnVerticalScroll", function(self, offset)
-    FauxScrollFrame_OnVerticalScroll(self, offset, ROW_H, ui.refresh)
+    FauxScrollFrame_OnVerticalScroll(self, offset, ROW_H, ui.redraw)
   end)
   ui.scroll = scroll
 

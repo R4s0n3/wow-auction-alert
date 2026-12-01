@@ -10,7 +10,7 @@ import { loadConfig } from "../src/config.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { Repo } from "../src/db/repo.ts";
 import { LiveHub } from "../src/live/hub.ts";
-import { DAY } from "./fixtures.ts";
+import { DAY, seedHistory } from "./fixtures.ts";
 
 const LUA = Bun.which("lua5.1");
 const ROOT = join(import.meta.dir, "..");
@@ -32,7 +32,7 @@ describe.skipIf(!LUA)("Addon (lua5.1)", () => {
     const dir = mkdtempSync(join(tmpdir(), "wahp-e2e-"));
     afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-    test("Pestblüte zeigt im Tooltip eine Kaufempfehlung mit echtem Preis", async () => {
+    test("Pestblüte zeigt im Tooltip: jetzt billig, kaufen, mit echtem Preis und Normalpreis", async () => {
       // Echte Forever-Wissensbasis, Event 25 Tage in der Zukunft, damit der Test nicht altert
       const eventDate = new Date(Date.now() + 25 * DAY).toISOString().slice(0, 10);
       const knowledge = { ...forever, events: forever.events.map((e) => ({ ...e, date: eventDate })) };
@@ -45,6 +45,9 @@ describe.skipIf(!LUA)("Addon (lua5.1)", () => {
         const svDir = join(game, "WTF", "Account", "ACC", "SavedVariables");
         mkdirSync(svDir, { recursive: true });
         cpSync(join(ROOT, "addon", "WowAhPrediction"), addonDir, { recursive: true });
+
+        // Ein paar Tage Historie auf dem Server: Pestblüte kostete sonst 60s
+        seedHistory(repo, "eu-everlook-alliance", Date.now() - 3 * 3_600_000, [{ itemId: 13466, prices: [6000, 6000, 6000, 6000], quantity: 100 }]);
 
         // 1. Addon scannt (Lua) und schreibt SavedVariables wie WoW beim /reload
         lua("scan", join(svDir, "WowAhPrediction.lua"));
@@ -61,11 +64,11 @@ describe.skipIf(!LUA)("Addon (lua5.1)", () => {
 
         // 3. Addon lädt die neue Data.lua und zeigt den Tooltip
         const tooltip = lua("tooltip", join(addonDir, "Data.lua"), "13466");
-        expect(tooltip).toContain("KAUFEN");
-        expect(tooltip).toContain("Peak +48 %");
-        // Marktpreis aus dem Scan: (1 × 1c + 14,15 × 40s) / 15,15 Stück ≈ 37s 43c, Peak = × 1,48
-        expect(tooltip).toContain("Jetzt 0g 37s 43c, Peak ~0g 55s 40c");
-        expect(tooltip).toContain("Raid-Welle 1");
+        // Marktpreis aus dem Scan: (1 × 1c + 14,15 × 40s) / 15,15 Stück ≈ 37s 43c, sonst 60s
+        expect(tooltip).toContain("KAUFEN|r  38 % unter normal · +0g 19s 57c/Stk");
+        expect(tooltip).toContain("Jetzt 0g 37s 43c · Normal 0g 60s 0c");
+        expect(tooltip).toContain("Kaufen bis 0g 47s 50c");
+        expect(tooltip).toContain("Prognose: +48 % · Raid-Welle 1");
       } finally {
         server.stop(true);
       }

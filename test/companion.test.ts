@@ -11,7 +11,7 @@ import { loadConfig } from "../src/config.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { Repo } from "../src/db/repo.ts";
 import { LiveHub } from "../src/live/hub.ts";
-import { DAY, EVENT_MS, testKnowledge } from "./fixtures.ts";
+import { DAY, EVENT_MS, seedHistory, testKnowledge } from "./fixtures.ts";
 
 // So schreibt WoW SavedVariables: Keys in Klammern, "-- [n]" hinter Array-Einträgen.
 const SV = `
@@ -140,16 +140,20 @@ describe("Companion gegen echten Server", () => {
 
   test("lädt neue Scans hoch, schreibt Data.lua und merkt sich, was schon oben ist", async () => {
     const { companion, addonDir, config } = setup();
+    // Ein paar Tage Historie, damit es einen Normalpreis gibt (Scan im SV: 10 min vor "jetzt")
+    const scannedAt = EVENT_MS - 25 * DAY - 600_000;
+    seedHistory(repo, "eu-everlook-alliance", scannedAt - 3 * 3_600_000, [{ itemId: 4, prices: [4000, 4000, 4000] }]);
     const first = await companion.syncOnce();
     expect(first).toEqual({ uploaded: 1, dataWritten: true, realm: "eu-everlook-alliance" });
 
-    const stats = repo.priceStats("eu-everlook-alliance", 4, 0, Date.now() + DAY * 365);
+    const stats = repo.priceStats("eu-everlook-alliance", 4, scannedAt, Date.now() + DAY * 365);
     expect(stats).toEqual({ median: 3800, count: 1 }); // Marktpreis statt Mindestpreis
 
     const lua = readFileSync(join(addonDir, "Data.lua"), "utf8");
     expect(lua).toContain('realm = "eu-everlook-alliance"');
+    expect(lua).toContain("version = 2,");
     expect(lua).toContain('name = "Pestblüte"');
-    expect(lua).toContain("current = 3800");
+    expect(lua).toContain("now = 3800, normal = 4000");
 
     // Zweiter Durchlauf: nichts Neues, Datei bleibt unangetastet
     expect(await companion.syncOnce(true)).toEqual({ uploaded: 0, dataWritten: false, realm: "eu-everlook-alliance" });

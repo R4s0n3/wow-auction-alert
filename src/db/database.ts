@@ -67,7 +67,12 @@ CREATE TABLE IF NOT EXISTS items (
   subclass_id     INTEGER,
   -- Ersatz, solange die Klasse fehlt: Kategorie aus dem Wowhead-Tooltip
   wh_kind         TEXT,
-  wh_checked_at   INTEGER
+  wh_checked_at   INTEGER,
+  -- Händlerpreise von Wowhead (Kupfer): was der Händler zahlt, und wofür er es verkauft
+  -- (nur wenn ein Händler es führt). Untergrenze und Deckel für AH-Preise.
+  vendor_sell       INTEGER,
+  vendor_buy        INTEGER,
+  vendor_checked_at INTEGER
 );
 
 -- Was die Handwerks-Fraktion verlangt: Abgefangene Kisten werden mit Paketen aus
@@ -124,7 +129,15 @@ export function openDatabase(path: string): Database {
   const itemColumns = new Set((db.query("PRAGMA table_info(items)").all() as Array<{ name: string }>).map((c) => c.name));
   if (!itemColumns.has("icon")) db.exec("ALTER TABLE items ADD COLUMN icon TEXT");
   if (!itemColumns.has("icon_checked_at")) db.exec("ALTER TABLE items ADD COLUMN icon_checked_at INTEGER");
-  const added: Array<[string, string]> = [["class_id", "INTEGER"], ["subclass_id", "INTEGER"], ["wh_kind", "TEXT"], ["wh_checked_at", "INTEGER"]];
+  const added: Array<[string, string]> = [
+    ["class_id", "INTEGER"],
+    ["subclass_id", "INTEGER"],
+    ["wh_kind", "TEXT"],
+    ["wh_checked_at", "INTEGER"],
+    ["vendor_sell", "INTEGER"],
+    ["vendor_buy", "INTEGER"],
+    ["vendor_checked_at", "INTEGER"],
+  ];
   for (const [col, type] of added) {
     if (!itemColumns.has(col)) db.exec(`ALTER TABLE items ADD COLUMN ${col} ${type}`);
   }

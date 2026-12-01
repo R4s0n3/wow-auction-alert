@@ -6,6 +6,7 @@ export const ACTION_LABEL: Record<Action, string> = {
   sell: "VERKAUFEN",
   avoid: "MEIDEN",
   watch: "BEOBACHTEN",
+  invest: "INVESTIEREN",
 };
 
 export function formatGold(copper: number | null): string {

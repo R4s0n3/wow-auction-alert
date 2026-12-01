@@ -89,6 +89,80 @@ export async function resolveItemMeta(
 /** Alter Name */
 export const resolveIcons = resolveItemMeta;
 
+/** Wowhead-XML eines Items: Händlerpreise, Quelle und Itemklasse */
+const ITEM_XML = (itemId: number) => `https://www.wowhead.com/forever/item=${itemId}&xml`;
+/** Wowheads Quellen-Typ für "wird von Händlern verkauft" */
+const SOURCE_VENDOR = 5;
+
+export interface VendorLookup {
+  /** Händler zahlt so viel (Kupfer pro Stück), null = nicht verkäuflich */
+  sell: number | null;
+  /** Händler verkauft es für so viel, nur wenn ein Händler es führt */
+  buy: number | null;
+  classId: number | null;
+  subclassId: number | null;
+}
+
+function cdataJson(xml: string, tag: string): Record<string, unknown> | null {
+  const m = xml.match(new RegExp(`<${tag}><!\\[CDATA\\[([\\s\\S]*?)\\]\\]></${tag}>`));
+  if (!m) return null;
+  try {
+    return JSON.parse(`{${m[1]}}`) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+/** Fragt Wowhead nach Händlerpreisen. null bei Netzwerkfehler (später nochmal), sonst das Ergebnis, auch wenn leer. */
+export async function lookupVendor(itemId: number, fetchImpl: typeof fetch = fetch): Promise<VendorLookup | null> {
+  let res: Response;
+  try {
+    res = await fetchImpl(ITEM_XML(itemId), { headers: { accept: "application/xml", "user-agent": "Mozilla/5.0 (compatible; wahp-server/1.0)" } });
+  } catch {
+    return null;
+  }
+  if (!res.ok) return null;
+  const xml = await res.text().catch(() => "");
+  const empty: VendorLookup = { sell: null, buy: null, classId: null, subclassId: null };
+  if (!xml.includes("<item ")) return xml.includes("<wowhead") ? empty : null; // unbekanntes Item / kaputte Antwort
+  const json = cdataJson(xml, "json");
+  const equip = cdataJson(xml, "jsonEquip");
+  const int = (v: unknown) => (Number.isInteger(v) && (v as number) > 0 ? (v as number) : null);
+  const sources = Array.isArray(json?.source) ? (json!.source as unknown[]) : [];
+  return {
+    sell: int(equip?.sellprice),
+    buy: sources.includes(SOURCE_VENDOR) ? int(equip?.buyprice) : null,
+    classId: Number.isInteger(json?.classs) ? (json!.classs as number) : null,
+    subclassId: Number.isInteger(json?.subclass) ? (json!.subclass as number) : null,
+  };
+}
+
+/**
+ * Holt fehlende Händlerpreise, höchstens `max` pro Aufruf, wenige Anfragen gleichzeitig.
+ * Gibt die Anzahl der abgefragten Items zurück.
+ */
+export async function resolveVendors(
+  repo: Repo,
+  itemIds: number[],
+  opts: { now?: number; fetchImpl?: typeof fetch; concurrency?: number; max?: number } = {},
+): Promise<number> {
+  const now = opts.now ?? Date.now();
+  const todo = repo.missingVendor([...new Set(itemIds)]).slice(0, opts.max ?? 500);
+  let next = 0;
+  let done = 0;
+  const workers = Array.from({ length: Math.min(opts.concurrency ?? 4, todo.length) }, async () => {
+    while (next < todo.length) {
+      const itemId = todo[next++]!;
+      const info = await lookupVendor(itemId, opts.fetchImpl);
+      if (!info) continue; // Netz weg: beim nächsten Durchlauf nochmal
+      repo.setVendor(itemId, info, now);
+      done += 1;
+    }
+  });
+  await Promise.all(workers);
+  return done;
+}
+
 /** Icons für eine Liste von Items, nur die bekannten */
 export function iconsFor(repo: Repo, itemIds: number[]): Map<number, string> {
   const out = new Map<number, string>();

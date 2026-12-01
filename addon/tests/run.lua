@@ -113,102 +113,146 @@ test("es werden höchstens MAX_SCANS Scans aufgehoben", function()
   eq(#WAHP_DB.scans, ns.MAX_SCANS)
 end)
 
-local PRED = {
-  action = "buy", name = "Pestblüte", event = "Raid-Welle 1", eventDate = "2026-12-09",
-  impact = 0.48, confidence = 0.51, netUpside = 0.41, current = 4250, peak = 63000,
-  buyUntil = "2026-12-05", sellFrom = "2026-12-08", sellTo = "2026-12-19",
-  why = "Raid-Welle 1 → Elixier des Mungos → Pestblüte: Gilden stocken ein", cat = "trade",
+-- Data.lua v2: pro Item Normalpreis und Schwellen (Kupfer pro Stück), wie vom Server
+local function data(items, extra)
+  local d = { version = 2, realm = "eu-alliance", generatedAt = os.time(), scannedAt = os.time() - 60, margin = 0.2, minProfit = 500, ahCut = 0.05, items = items }
+  for k, v in pairs(extra or {}) do d[k] = v end
+  return d
+end
+
+-- Pestblüte: jetzt 34s, normal 45s, Kaufen bis 35s -> KAUFEN
+local HERB = { name = "Pestblüte", cat = "trade", now = 3400, normal = 4500, buy = 3500, sell = 5400, conf = 0.86, days = 6, qty = 400, usualQty = 380 }
+-- Schwarzer Lotus: jetzt 13g, normal 8g 80s -> VERKAUFEN, 48 % über normal
+local LOTUS = { name = "Schwarzer Lotus", cat = "trade", now = 130000, normal = 88000, buy = 70000, sell = 105600, conf = 0.86, days = 6, qty = 40, usualQty = 50 }
+-- Arkanitbarren: KI erwartet +18 % bis zum Raid -> INVESTIEREN
+local BAR = {
+  name = "Arkanitbarren", cat = "trade", now = 342000, normal = 380000, sell = 448400, invest = 354700, target = 448400, conf = 0.6, days = 6, qty = 90, usualQty = 85,
+  ai = { change = 0.18, conf = 0.6, event = "Onyxia 9.12. → Feuerschutz", why = "Raid braucht Feuerschutz.", src = "ai", buyBy = "2026-12-05", sellFrom = "2026-12-09", sellTo = "2026-12-19" },
+}
+-- Kiste der Handwerks-Fraktion: KI erwartet -30 % vom heutigen Preis -> VERKAUFEN, kein Kaufen
+local CRATE = {
+  name = "Abgefangene Kiste", cat = "faction", uses = "Craftsman's Writ: Kiste", now = 9700, normal = 9000, sell = 7875, noBuy = "forecast", conf = 0.65, days = 5, qty = 30, usualQty = 28,
+  ai = { change = -0.3, conf = 0.65, event = "Writs brechen ein", why = "Händlerware ohne Abnehmer.", src = "ai" },
 }
 
-test("Tooltip zeigt Empfehlung, Preise und Begründung erst mit Shift", function()
-  local H, ns = fresh()
-  WAHP_DATA = { realm = "eu", generatedAt = os.time(), items = { [13466] = { PRED } } }
+test("Tooltip: Aktion, jetzt und normal, Kaufen bis / Verkaufen ab, Begründung mit Shift", function()
+  local H = fresh()
+  WAHP_DATA = data({ [13466] = HERB })
   local lines = H.hoverItem(13466)
   contains(lines[2][1], "KAUFEN")
-  contains(lines[2][1], "bis 05.12. · Peak +48 % · 51 % sicher")
-  contains(lines[3][1], "Jetzt 0g 42s 50c, Peak ~6g 30s 0c")
-  eq(lines[4][1], "Raid-Welle 1")
+  contains(lines[2][1], "24 % unter normal · +0g 8s 75c/Stk")
+  eq(lines[3][1], "Jetzt 0g 34s 0c · Normal 0g 45s 0c")
+  eq(lines[4][1], "Kaufen bis 0g 35s 0c · Verkaufen ab 0g 54s 0c")
   eq(lines[5][1], "(Shift: Begründung)")
 
   H.shift = true
   lines = H.hoverItem(13466)
-  contains(lines[5][1], "Warum: Raid-Welle 1 → Elixier des Mungos")
+  eq(lines[5][1], "Warum: 24 % unter dem Normalpreis. Zum Normalpreis wieder eingestellt bleiben nach AH-Gebühr 0g 8s 75c pro Stück.")
+end)
+
+test("Echtzeit: Der eigene Scan ist frischer als Data.lua, das Signal dreht sofort", function()
+  local H, ns = fresh()
+  WAHP_DATA = data({ [13466] = HERB })
+  eq(ns.collect("buy")[1].itemId, 13466, "laut Data.lua billig")
+  -- Neuer Scan: Pestblüte ist auf 60s gestiegen, also über "Verkaufen ab 54s"
+  WAHP_DB.scans = { { scannedAt = WAHP_DATA.scannedAt + 600, items = { [13466] = { min = 5900, mkt = 6000, q = 300 } } } }
+  eq(#ns.collect("buy"), 0)
+  local r = ns.collect("sell")[1]
+  eq(r.itemId, 13466)
+  eq(r.price, 6000)
+  eq(r.fresh, true)
+  contains(H.hoverItem(13466)[2][1], "VERKAUFEN|r  33 % über normal")
+  -- Ein älterer eigener Scan zählt nicht
+  WAHP_DB.scans[1].scannedAt = WAHP_DATA.scannedAt - 600
+  eq(ns.collect("buy")[1].itemId, 13466)
+  -- Im frischen Scan gar nicht im AH: kein Signal
+  WAHP_DB.scans[1] = { scannedAt = WAHP_DATA.scannedAt + 600, items = {} }
+  eq(#ns.collect("buy") + #ns.collect("sell"), 0)
+  eq(H.hoverItem(13466)[3][1], "Gerade nicht im AH · Normal 0g 45s 0c")
+end)
+
+test("Kaum Angebot: Verkaufen rechnet höchstens mit dem 1,5-Fachen vom Normalpreis", function()
+  local H, ns = fresh()
+  -- normal 20s, sonst 300 im AH, jetzt nur 20 zu je 1g (jemand hat den Markt leer gekauft)
+  WAHP_DATA = data({ [8154] = { name = "Skorpidschuppe", cat = "trade", now = 10000, normal = 2000, sell = 2400, conf = 0.86, days = 6, qty = 20, usualQty = 300 } })
+  local r = ns.collect("sell")[1]
+  eq(r.thin, true)
+  eq(math.floor(r.profit + 0.5), 950, "(1,5 × 20s - 20s) × 0,95")
+  contains(H.hoverItem(8154)[2][1], "VERKAUFEN|r  kaum Angebot")
 end)
 
 test("Tooltip warnt bei alten Daten und bleibt bei unbekannten Items leer", function()
   local H = fresh()
-  WAHP_DATA = { realm = "eu", generatedAt = os.time() - 30 * 3600, items = { [13466] = { PRED } } }
+  WAHP_DATA = data({ [13466] = HERB }, { generatedAt = os.time() - 30 * 3600 })
   local lines = H.hoverItem(13466)
-  contains(lines[#lines][1], "Prognose ist 30 h alt")
+  contains(lines[#lines][1], "Daten sind 30 h alt")
   eq(#H.hoverItem(99999), 0)
 end)
 
-test("Tooltip für KI-Prognose mit erwartetem Preisverfall", function()
+test("Tooltip: KI-Investition und erwarteter Verfall", function()
   local H = fresh()
-  local falling = {
-    action = "sell", src = "ai", name = "Pestblüte", event = "Mehr Spieler auf 60", impact = -0.3,
-    confidence = 0.6, netUpside = -0.33, current = 4000, peak = 2800, sellTo = "2026-12-01",
-    why = "Nach dem Launch farmen immer mehr Spieler Kräuter.",
-  }
-  WAHP_DATA = { realm = "eu", generatedAt = os.time(), items = { [13466] = { falling } } }
-  local lines = H.hoverItem(13466)
-  contains(lines[2][1], "VERKAUFEN")
-  contains(lines[2][1], "vorher loswerden · Tief -30 % · 60 % sicher")
-  contains(lines[3][1], "Jetzt 0g 40s 0c, Tief ~0g 28s 0c")
-  eq(lines[4][1], "KI: Mehr Spieler auf 60")
+  WAHP_DATA = data({ [12360] = BAR, [5] = CRATE })
+  local lines = H.hoverItem(12360)
+  contains(lines[2][1], "INVESTIEREN|r  KI +18 % bis 05.12. · +8g 39s 80c/Stk")
+  eq(lines[4][1], "Investieren bis 35g 47s 0c · Verkaufen ab 44g 84s 0c")
+  eq(lines[5][1], "KI: +18 % · Onyxia 9.12. → Feuerschutz")
+  lines = H.hoverItem(5)
+  contains(lines[2][1], "VERKAUFEN|r  KI erwartet -30 %")
+  eq(lines[4][1], "Verkaufen ab 0g 78s 75c")
   H.shift = true
-  lines = H.hoverItem(13466)
-  eq(lines[5][1], "Warum: Nach dem Launch farmen immer mehr Spieler Kräuter.")
+  lines = H.hoverItem(5)
+  eq(lines[6][1], "Warum: KI erwartet -30 %. Händlerware ohne Abnehmer.")
 end)
 
-test("/wahp list sortiert Verkaufen vor Kaufen", function()
+test("/wahp list: Verkaufen, Kaufen, Investieren im Fokus", function()
   local H = fresh()
-  local sell = { action = "sell", name = "Traumblatt", netUpside = 0.1, sellTo = "2026-12-19" }
-  WAHP_DATA = { realm = "eu", generatedAt = os.time(), items = { [13466] = { PRED }, [13463] = { sell } } }
+  WAHP_DATA = data({ [13466] = HERB, [13468] = LOTUS, [12360] = BAR, [5] = CRATE })
   SlashCmdList.WAHP("list")
-  contains(H.chat[1], "2 Signale für eu")
-  contains(H.chat[2], "Traumblatt")
-  contains(H.chat[3], "Pestblüte")
+  contains(H.chat[1], "VERKAUFEN")
+  contains(H.chat[1], "1 im Fokus") -- die Kiste ist Fraktion, nicht Fokus
+  contains(H.chat[2], "Schwarzer Lotus")
+  contains(H.chat[3], "KAUFEN")
+  contains(H.chat[4], "Pestblüte")
+  contains(H.chat[5], "INVESTIEREN")
+  contains(H.chat[6], "Arkanitbarren")
 end)
 
 -- Fenster ---------------------------------------------------------------------
 
-local LOTUS = {
-  action = "sell", src = "ai", name = "Schwarzer Lotus", event = "Mehr Spieler auf 60", impact = -0.3,
-  confidence = 0.7, netUpside = -0.33, current = 950000, peak = 665000, sellTo = "2026-12-05", why = "Mehr Lotus-Farmer.", cat = "trade",
-}
-local CRATE = {
-  action = "sell", src = "ai", name = "Abgefangene Kiste", event = "Writs brechen ein", impact = -0.7,
-  confidence = 0.65, netUpside = -0.72, current = 97, peak = 29, sellTo = "2026-11-28", why = "Händlerware ohne Abnehmer.", cat = "faction",
-  uses = "Craftsman's Writ: Kiste",
-}
 local function withData()
-  WAHP_DATA = { realm = "eu-alliance", generatedAt = os.time(), items = { [13466] = { PRED }, [13468] = { LOTUS }, [5] = { CRATE } } }
+  WAHP_DATA = data({ [13466] = HERB, [13468] = LOTUS, [12360] = BAR, [5] = CRATE })
 end
 
-test("Fenster: /wahp öffnet, Verkaufen nach Gold sortiert, Suche, Taschen, Details", function()
+test("Fenster: vier Listen, nach Gewinn sortiert, Suche, Taschen, Details", function()
   local H, ns = fresh()
   withData()
   SlashCmdList.WAHP("")
   assert(WAHPFrame and WAHPFrame:IsShown(), "Fenster offen")
   ns.ui.catButtons.all:Click() -- die Kiste ist eine Fraktions-Kiste, im Fokus nicht dabei
   local rows = ns.ui.rows
-  eq(rows[1].itemId, 13468, "Lotus (-30 % auf 95g) vor der Kiste (-70 % auf 97c)")
+  eq(rows[1].itemId, 13468, "Lotus (+3g 99s pro Stück) vor der Kiste (+6s 65c)")
   eq(rows[2].itemId, 5)
   eq(rows[3]:IsShown(), false)
-  contains(rows[1].badge.text, "-30 %")
-  contains(rows[1].sub.text, "95g 0s 0c")
-  contains(rows[1].sub.text, "66g 50s 0c")
-  contains(rows[1].sub.text, "bis 05.12.")
+  contains(rows[1].badge.text, "+48 %")
+  contains(rows[1].sub.text, "13g 0s 0c")
+  contains(rows[1].sub.text, "sonst|r 8g 80s 0c")
+  contains(rows[1].sub.text, "+3g 99s 0c/Stk")
   contains(rows[1].name.text, "Schwarzer Lotus")
-  contains(rows[1].name.text, "KI")
+  contains(rows[2].badge.text, "KI -30 %")
+  contains(rows[2].name.text, "KI")
   eq(rows[1].icon.texture, "icon-13468")
   contains(ns.ui.tabs[1].button.text, "Verkaufen")
   contains(ns.ui.tabs[1].button.text, "2")
 
   ns.ui.setTab("buy")
   eq(rows[1].itemId, 13466)
-  contains(rows[1].badge.text, "+41 %")
+  contains(rows[1].badge.text, "-24 %")
+  contains(rows[1].sub.text, "0g 34s 0c  |cff888888»|r  0g 45s 0c")
+  eq(rows[2]:IsShown(), false)
+
+  ns.ui.setTab("invest")
+  eq(rows[1].itemId, 12360)
+  contains(rows[1].badge.text, "+18 %")
   contains(rows[1].sub.text, "bis 05.12.")
 
   ns.ui.setTab("sell")
@@ -222,19 +266,22 @@ test("Fenster: /wahp öffnet, Verkaufen nach Gold sortiert, Suche, Taschen, Deta
   ns.ui.search:SetText("")
   ns.ui.search.scripts.OnTextChanged(ns.ui.search)
 
-  H.bags = { [5] = 40 }
+  H.bags = { [5] = 40, [12360] = 3 }
   ns.ui.setTab("bags")
-  eq(rows[1].itemId, 5)
+  eq(rows[1].itemId, 5, "Verkaufen zuerst")
   contains(rows[1].sub.text, "40x")
-  eq(rows[2]:IsShown(), false)
+  eq(rows[2].itemId, 12360)
+  eq(rows[3]:IsShown(), false)
 
   rows[1]:Click()
-  contains(ns.ui.details.why.text, "KI: Writs brechen ein")
-  contains(ns.ui.details.why.text, "Händlerware ohne Abnehmer.")
+  local why = ns.ui.details.why.text
+  contains(why, "Verkaufen ab 0g 78s 75c")
+  contains(why, "KI: Writs brechen ein")
+  contains(why, "Händlerware ohne Abnehmer.")
+  contains(why, "Verlangt von: Craftsman's Writ: Kiste")
   eq(ns.ui.details.link.text, "https://www.wowhead.com/forever/de/item=5")
   rows[1].scripts.OnEnter(rows[1])
   eq(GameTooltip.item, 5, "Item-Tooltip beim Drüberfahren")
-  contains(ns.ui.details.why.text, "Verlangt von: Craftsman's Writ: Kiste")
 end)
 
 test("Fenster: Begründung hat einen festen Kasten über der Wowhead-Zeile, Rest im Tooltip", function()
@@ -242,7 +289,7 @@ test("Fenster: Begründung hat einen festen Kasten über der Wowhead-Zeile, Rest
   withData()
   SlashCmdList.WAHP("")
   ns.ui.catButtons.all:Click()
-  ns.ui.rows[2]:Click() -- die Kiste: Event, "Verlangt von" und Begründung
+  ns.ui.rows[2]:Click() -- die Kiste: Schwellen, KI, "Verlangt von" und Begründung
   local d, f = ns.ui.details, WAHPFrame
 
   -- Kasten: oben und unten am Fenster verankert, hängt also nicht an der Textlänge
@@ -264,10 +311,10 @@ test("Fenster: Begründung hat einen festen Kasten über der Wowhead-Zeile, Rest
   assert(top.y - bottom.y >= 6 * 13.3, "Platz für 6 Zeilen")
   eq(d.why.maxLines, 6)
 
-  -- Kurzes zuerst: Event, dann "Verlangt von", die lange Begründung zuletzt
+  -- Kurzes zuerst: Schwellen, KI, "Verlangt von", die lange Begründung zuletzt
   local text = d.why.text
-  local e, u, w = text:find("KI: Writs brechen ein", 1, true), text:find("Verlangt von: Craftsman's Writ: Kiste", 1, true), text:find("Händlerware ohne Abnehmer.", 1, true)
-  assert(e and u and w and e < u and u < w, "Reihenfolge: " .. text)
+  local t, e, u, w = text:find("Verkaufen ab", 1, true), text:find("KI: Writs brechen ein", 1, true), text:find("Verlangt von: Craftsman's Writ: Kiste", 1, true), text:find("Händlerware ohne Abnehmer.", 1, true)
+  assert(t and e and u and w and t < e and e < u and u < w, "Reihenfolge: " .. text)
 
   -- Tooltip mit allem nur, wenn der Text abgeschnitten ist
   GameTooltip.lines, GameTooltip.shown = {}, false
@@ -277,22 +324,24 @@ test("Fenster: Begründung hat einen festen Kasten über der Wowhead-Zeile, Rest
   d.why.IsTruncated = function() return true end
   d.whyHover.scripts.OnEnter(d.whyHover)
   eq(GameTooltip.shown, true)
-  eq(GameTooltip.lines[1][1], "KI: Writs brechen ein")
-  eq(GameTooltip.lines[2][1], "Verlangt von: Craftsman's Writ: Kiste")
-  eq(GameTooltip.lines[3][1], "Händlerware ohne Abnehmer.")
-  eq(GameTooltip.lines[3][5], true, "Begründung wird umgebrochen")
+  eq(GameTooltip.lines[1][1], "Verkaufen ab 0g 78s 75c")
+  eq(GameTooltip.lines[2][1], "KI: Writs brechen ein")
+  eq(GameTooltip.lines[3][1], "Verlangt von: Craftsman's Writ: Kiste")
+  eq(GameTooltip.lines[4][1], "KI erwartet -30 %. Händlerware ohne Abnehmer.")
+  eq(GameTooltip.lines[4][5], true, "Begründung wird umgebrochen")
   d.whyHover.scripts.OnLeave(d.whyHover)
   eq(GameTooltip.shown, false)
 end)
 
 test("Fenster: Kategorie-Leiste filtert, Fokus ist Standard, Wahl bleibt gespeichert", function()
   local H, ns = fresh()
-  WAHP_DATA = { realm = "eu-alliance", generatedAt = os.time(), items = {
-    [13468] = { LOTUS }, [5] = { CRATE },
-    [6] = { { action = "sell", name = "Cindercloth Robe", cat = "gear", uses = "Craftsman's Writ: Cindercloth Robe", impact = -0.3, confidence = 0.5, current = 60000, peak = 42000 } },
-    [7] = { { action = "sell", name = "Feuerschutztrank", cat = "consumable", impact = -0.2, confidence = 0.5, current = 9000, peak = 7000 } },
-    [8] = { { action = "sell", name = "Ohne Kategorie", impact = -0.4, confidence = 0.6, current = 5000, peak = 3000 } },
-  } }
+  local function sell(name, cat, uses) return { name = name, cat = cat, uses = uses, now = 13000, normal = 10000, sell = 12000, conf = 0.6, days = 6, qty = 50, usualQty = 50 } end
+  WAHP_DATA = data({
+    [13468] = LOTUS, [5] = CRATE,
+    [6] = sell("Cindercloth Robe", "gear", "Craftsman's Writ: Cindercloth Robe"),
+    [7] = sell("Feuerschutztrank", "consumable"),
+    [8] = sell("Ohne Kategorie"),
+  })
   SlashCmdList.WAHP("")
   local rows = ns.ui.rows
   eq(ns.uiState.cat, "focus")
@@ -308,10 +357,20 @@ test("Fenster: Kategorie-Leiste filtert, Fokus ist Standard, Wahl bleibt gespeic
   eq(rows[1].itemId, 7)
   eq(rows[2]:IsShown(), false)
   ns.ui.catButtons.recipe:Click()
-  contains(ns.ui.empty.text, "Nichts in dieser Kategorie")
+  contains(ns.ui.empty.text, "Gerade nichts in dieser Kategorie")
   ns.ui.catButtons.all:Click()
   eq(rows[5]:IsShown(), true, "Alle zeigt auch die ohne Kategorie")
   eq(WAHP_DB.settings.category, "all")
+end)
+
+test("alte Data.lua (Version 1): Fenster sagt, was zu tun ist, Tooltip bleibt leer", function()
+  local H, ns = fresh()
+  WAHP_DATA = { realm = "eu", generatedAt = os.time(), items = { [13466] = { { action = "buy", name = "Pestblüte" } } } }
+  SlashCmdList.WAHP("")
+  contains(ns.ui.empty.text, "Data.lua ist veraltet")
+  eq(#H.hoverItem(13466), 0)
+  H.bags = { [13466] = 5 }
+  eq(#ns.collect("bags"), 0)
 end)
 
 test("Forever-Client: Itemklasse über C_Item, Münzen ohne alte globale Funktion", function()
@@ -327,8 +386,8 @@ test("Forever-Client: Itemklasse über C_Item, Münzen ohne alte globale Funktio
     openAhAndScan(H, ns)
     eq(WAHP_DB.itemInfo[13466].cls, 7, "Klasse über C_Item")
     eq(ns.coinString(4250), "C4250")
-    WAHP_DATA = { realm = "eu", generatedAt = os.time(), items = { [13466] = { PRED } } }
-    contains(H.hoverItem(13466)[3][1], "Jetzt C4250")
+    WAHP_DATA = data({ [13466] = HERB }, { scannedAt = os.time() + 3600 }) -- Server neuer als der Scan
+    contains(H.hoverItem(13466)[3][1], "Jetzt C3400 · Normal C4500")
   end)
   GetItemInfoInstant, C_Item, GetCoinTextureString, C_CurrencyInfo = instant, nil, coins, nil
   assert(ok, err)

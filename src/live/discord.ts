@@ -4,16 +4,18 @@ import { byWorth } from "../engine/rank.ts";
 import { CATEGORIES, isCrate, isWrit } from "../categories.ts";
 import { iconUrl, wowheadUrl } from "../icons.ts";
 
-// Eine Nachricht pro Realm und Durchlauf. Darin eine Karte pro Item, mit Icon als
+// Eine Nachricht pro Realm und Scan. Darin eine Karte pro Item, mit Icon als
 // Vorschaubild und dem Namen als Wowhead-Link. Pro Karte zwei kurze Zeilen mit
-// Symbolen: was passiert, Preis jetzt → Ziel, bis wann, wie sicher. Verkaufen zuerst.
-// Die Begründung steht im Spiel im Tooltip und auf der Website.
+// Symbolen: was jetzt los ist (billig, teuer, KI erwartet Verfall), Preis jetzt und
+// normal, Gewinn pro Stück, wie sicher. Verkaufen zuerst. Die Begründung steht im
+// Spiel im Tooltip und auf der Website.
 
 const MAX_EMBEDS = 10; // Discord-Limit pro Nachricht
 const MAX_SELLS = 6;
 const MAX_BUYS_WITH_SELLS = 4;
 const RED = 0xe74c3c;
 const GREEN = 0x2ecc71;
+const BLUE = 0x3498db;
 
 interface Embed {
   author?: { name: string };
@@ -60,8 +62,36 @@ export function dots(confidence: number): string {
   return "●".repeat(n) + "○".repeat(5 - n);
 }
 
-/** Zwei Zeilen pro Item: "📉 **−30 %** · 95g → 66g 50s" und "⏳ 05.12. · ●●●●○ 🤖" */
+/**
+ * Zwei Zeilen pro Handelssignal, z. B. Kaufen: "🛒 **−25 %** · 34g → 45g" und
+ * "+7g/Stk · ●●●●○". Verkaufen: "💰 **+38 %** · 2g 50s (sonst 1g 80s)".
+ */
 export function itemLines(p: Prediction): [string, string] {
+  const m = p.market;
+  if (!m) return forecastLines(p);
+  const now = p.currentPrice ?? 0;
+  const target = m.target ?? m.normal;
+  let first: string;
+  if (p.action === "buy") first = `🛒 **${pct(p.impact)}** · ${shortGold(now)} → ${shortGold(m.normal)}`;
+  else if (p.action === "invest") first = `📈 **${pct(target / m.normal - 1)}** · ${shortGold(now)} → ${shortGold(target)}`;
+  else if (m.reason === "drop") first = `📉 **KI ${pct(p.forecast?.change ?? target / m.normal - 1)}** · ${shortGold(now)} → ${shortGold(target)}`;
+  else if (m.reason === "thin") first = `🏷️ **Kaum Angebot** · ${shortGold(now)} (sonst ${shortGold(m.normal)})`;
+  else if (m.reason === "peak") first = `🎉 **Event-Hoch** · ${shortGold(now)} (sonst ${shortGold(m.normal)})`;
+  else first = `💰 **${pct(p.impact)}** · ${shortGold(now)} (sonst ${shortGold(m.normal)})`;
+  const gain = m.profit !== null && m.profit > 0 ? `+${shortGold(m.profit)}/Stk` : null;
+  const deadline = p.action === "invest" && p.buyUntil ? `⏳ ${shortDate(p.buyUntil)}` : null;
+  const second = [gain, deadline, dots(p.confidence) + (aiDriven(p) ? " 🤖" : ""), usesHint(p)].filter(Boolean).join(" · ");
+  return [first, second];
+}
+
+/** Steckt die KI hinter dem Signal (erwarteter Verfall, Event)? Nicht, wenn nur der Preis gerade billig oder teuer ist. */
+export function aiDriven(p: Prediction): boolean {
+  const reason = p.market?.reason;
+  return p.forecast?.source === "ai" && (reason === "drop" || reason === "peak" || reason === "event");
+}
+
+/** Alte Prognose ohne Marktlage (nur noch für alte Alerts) */
+function forecastLines(p: Prediction): [string, string] {
   const prices = p.currentPrice !== null && p.expectedPeakPrice !== null ? ` · ${shortGold(p.currentPrice)} → ${shortGold(p.expectedPeakPrice)}` : "";
   let first: string;
   let deadline: string | null;
@@ -100,7 +130,7 @@ function card(p: Prediction, extras: DiscordExtras, header?: string): Embed {
     title: `${emoji}${p.itemName}`.slice(0, 256),
     url: wowheadUrl(p.itemId),
     description: itemLines(p).join("\n"),
-    color: p.action === "buy" ? GREEN : RED,
+    color: p.action === "buy" ? GREEN : p.action === "invest" ? BLUE : RED,
     ...(icon ? { thumbnail: { url: iconUrl(icon, "large") } } : {}),
   };
 }
@@ -118,8 +148,8 @@ export function discordMessages(alerts: Alert[], extras: DiscordExtras = {}): Di
     const shownSells = sells.slice(0, MAX_SELLS);
     const shownBuys = buys.slice(0, shownSells.length > 0 ? MAX_BUYS_WITH_SELLS : MAX_EMBEDS - 2);
     const embeds = [
-      ...shownSells.map((p, i) => card(p, extras, i === 0 ? `🔴 VERKAUFEN · ${sells.length}` : undefined)),
-      ...shownBuys.map((p, i) => card(p, extras, i === 0 ? `🟢 KAUFEN · ${buys.length}` : undefined)),
+      ...shownSells.map((p, i) => card(p, extras, i === 0 ? `💰 JETZT VERKAUFEN · ${sells.length}` : undefined)),
+      ...shownBuys.map((p, i) => card(p, extras, i === 0 ? `🛒 JETZT KAUFEN · ${buys.length}` : undefined)),
     ];
     const hidden = sells.length + buys.length - embeds.length;
     const host = extras.publicUrl?.replace(/^https?:\/\//, "").replace(/\/+$/, "");
@@ -164,8 +194,8 @@ export async function sendDiscord(
 }
 
 /**
- * Wochenrückblick: eine Nachricht mit den 10 Gewinnern (jetzt kaufen), eine mit den
- * 10 Verlierern (jetzt verkaufen). Platz vor dem Namen, sonst wie die Alert-Karten.
+ * Wochenrückblick: eine Nachricht mit den 10 besten Käufen (billig jetzt oder vor einem
+ * Event), eine mit den 10 besten Verkäufen. Platz vor dem Namen, sonst wie die Alerts.
  */
 export function weeklyMessages(
   realm: string,
@@ -185,7 +215,7 @@ export function weeklyMessages(
     last.timestamp = new Date(now).toISOString();
     return { embeds };
   };
-  return [block(top.winners, "📈 GEWINNER DER WOCHE · jetzt kaufen"), block(top.losers, "📉 VERLIERER DER WOCHE · jetzt verkaufen")].filter(
+  return [block(top.winners, "🛒 TOP 10 DER WOCHE · kaufen"), block(top.losers, "💰 TOP 10 DER WOCHE · verkaufen")].filter(
     (m): m is DiscordMessage => m !== null,
   );
 }

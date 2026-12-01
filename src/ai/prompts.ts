@@ -124,6 +124,7 @@ Worauf es ankommt:
 - Was schon eingepreist ist, steigt nicht nochmal. Die Spalte Trend zeigt die Veränderung zur Vorwoche.
 - Handwerks-Fraktion: Abgefangene Kisten (Waylaid Crate) werden mit Paketen aus Handwerkswaren gefüllt (z. B. 20 Mithrilbarren), eine Handwerksverfügung (Craftsman's Writ) verlangt genau das Item aus ihrem Namen. Steht in der Kategorie "für Abgefangene Kisten" oder "für Handwerksverfügung", kommt von dort zusätzliche Nachfrage, die mit dem Wert der Belohnungen steigt und fällt. Hergestellte Ausrüstung ist nur deshalb in der Liste: Ist sie gerade billig, lohnt der Kauf für die Verfügung.
 - Nach einem Launch fallen viele Rohstoffpreise, weil immer mehr Spieler Stufe 60 erreichen und farmen. Das gilt besonders für Materialien ohne Endgame-Nachfrage.
+- Händlerpreise begrenzen den AH-Preis: Unter dem, was der Händler zahlt, fällt kein Preis (dann verkauft jeder an den Händler). Was ein Händler verkauft, steigt im AH kaum über seinen Preis. Prognosen, die gegen diese Grenzen laufen, sind wertlos. Liegt ein Preis schon am Händler-Ankauf, ist da nichts zu holen: flat.
 - Händlerwaren und Items mit sehr wenig Menge im AH sind schwer einzuschätzen. Dort lieber flat mit niedriger Sicherheit.
 - Stütze dich auf den Lagebericht. Was dort nicht steht, darfst du aus Classic-Wissen ableiten, aber dann mit niedrigerer Sicherheit.
 
@@ -153,6 +154,12 @@ function kindLabel(i: MarketItem): string {
   return extra.length ? `${base}, ${extra.join(", ")}` : base;
 }
 
+/** "zahlt 8s" / "zahlt 1s 25c, verkauft 5s" / "?" */
+function vendorLabel(i: MarketItem): string {
+  const parts = [i.vendorSell ? `zahlt ${formatGold(i.vendorSell)}` : null, i.vendorBuy ? `verkauft ${formatGold(i.vendorBuy)}` : null].filter(Boolean);
+  return parts.length ? parts.join(", ") : "?";
+}
+
 export function itemsPrompt(items: MarketItem[]): string {
   const rows = items.map((i) =>
     [
@@ -164,10 +171,11 @@ export function itemsPrompt(items: MarketItem[]): string {
       i.priceWeekBefore === null ? "?" : formatGold(i.priceWeekBefore),
       trend(i),
       i.quantity,
+      vendorLabel(i),
     ].join(" | "),
   );
   return `Bewerte diese ${items.length} Items. Preise pro Stück (g = Gold, s = Silber, c = Kupfer).
 
-itemId | Name | Qualität | Kategorie | Preis jetzt | Preis Vorwoche | Trend | Menge im AH
+itemId | Name | Qualität | Kategorie | Preis jetzt | Preis Vorwoche | Trend | Menge im AH | Händler
 ${rows.join("\n")}`;
 }

@@ -65,6 +65,9 @@ export interface MarketItem {
   kind?: CategoryKey;
   /** Verfügungen und Kisten der Handwerks-Fraktion, die das Item verlangen */
   uses?: string[];
+  /** Händlerpreise in Kupfer: was der Händler zahlt (Untergrenze), wofür er es verkauft (Händlerware) */
+  vendorSell?: number | null;
+  vendorBuy?: number | null;
 }
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;

@@ -1,6 +1,7 @@
 import { writTarget } from "../categories.ts";
 import type { Database } from "bun:sqlite";
 import type { Assessment, Brief, MarketItem, Source, StoredAssessment } from "../ai/types.ts";
+import type { Snapshot, Vendor } from "../engine/market.ts";
 import type { Action, Prediction, PriceProvider, PriceStats } from "../engine/predict.ts";
 
 export interface ScanItem {
@@ -206,6 +207,69 @@ export class Repo {
       add(r.need, r.source);
     }
     return out;
+  }
+
+  /** Zeitpunkt des neuesten Scans eines Realms */
+  latestScanTs(realm: string): number | null {
+    const row = this.db.query(`SELECT MAX(ts) AS ts FROM price_snapshots WHERE realm = $realm`).get({ realm }) as { ts: number | null };
+    return row.ts;
+  }
+
+  /** Alle Scans eines Realms seit `fromMs`, pro Item nach Zeit aufsteigend. Preis = Ø der günstigsten 15 %. */
+  snapshotsSince(realm: string, fromMs: number): Map<number, Snapshot[]> {
+    const rows = this.db
+      .query(
+        `SELECT item_id AS itemId, ts, MIN(COALESCE(market_price, min_buyout)) AS price, MIN(min_buyout) AS min, MAX(quantity) AS quantity
+         FROM price_snapshots WHERE realm = $realm AND ts >= $fromMs
+         GROUP BY item_id, ts ORDER BY item_id, ts`,
+      )
+      .all({ realm, fromMs }) as Array<Snapshot & { itemId: number }>;
+    const out = new Map<number, Snapshot[]>();
+    for (const { itemId, ...s } of rows) {
+      const list = out.get(itemId);
+      if (list) list.push(s);
+      else out.set(itemId, [s]);
+    }
+    return out;
+  }
+
+  /** Alle Items, die seit `sinceMs` in einem Scan waren */
+  recentItemIds(sinceMs: number): number[] {
+    return (this.db.query(`SELECT DISTINCT item_id AS id FROM price_snapshots WHERE ts >= $sinceMs`).all({ sinceMs }) as Array<{ id: number }>).map(
+      (r) => r.id,
+    );
+  }
+
+  /** Händlerpreise aller Items, für die Wowhead schon gefragt wurde */
+  vendorPrices(): Map<number, Vendor> {
+    const rows = this.db
+      .query(`SELECT item_id AS id, vendor_sell AS sell, vendor_buy AS buy FROM items WHERE vendor_checked_at IS NOT NULL`)
+      .all() as Array<{ id: number; sell: number | null; buy: number | null }>;
+    return new Map(rows.map((r) => [r.id, { sell: r.sell, buy: r.buy }]));
+  }
+
+  /** Items, deren Händlerpreise noch nie abgefragt wurden (die ändern sich nicht) */
+  missingVendor(itemIds: number[]): number[] {
+    const known = new Set(
+      (this.db.query(`SELECT item_id AS id FROM items WHERE vendor_checked_at IS NOT NULL`).all() as Array<{ id: number }>).map((r) => r.id),
+    );
+    return itemIds.filter((id) => !known.has(id));
+  }
+
+  /** Ergebnis der Wowhead-XML-Abfrage. Die Itemklasse aus dem Spiel hat Vorrang. */
+  setVendor(itemId: number, v: { sell: number | null; buy: number | null; classId: number | null; subclassId: number | null }, ts: number): void {
+    this.db
+      .query(
+        `INSERT INTO items (item_id, vendor_sell, vendor_buy, vendor_checked_at, class_id, subclass_id, updated_at)
+         VALUES ($itemId, $sell, $buy, $ts, $classId, $subclassId, $ts)
+         ON CONFLICT (item_id) DO UPDATE SET
+           vendor_sell = excluded.vendor_sell,
+           vendor_buy = excluded.vendor_buy,
+           vendor_checked_at = excluded.vendor_checked_at,
+           class_id = COALESCE(class_id, excluded.class_id),
+           subclass_id = COALESCE(subclass_id, excluded.subclass_id)`,
+      )
+      .run({ itemId, ...v, ts });
   }
 
   itemNames(itemIds: number[]): Map<number, string> {

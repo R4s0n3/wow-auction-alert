@@ -1,3 +1,4 @@
+import type { Repo } from "../src/db/repo.ts";
 import type { PriceProvider } from "../src/engine/predict.ts";
 import type { Knowledge } from "../src/knowledge/types.ts";
 
@@ -47,3 +48,33 @@ export function fakePrices(points: Array<[number, number, number]>): PriceProvid
 }
 
 export const noPrices: PriceProvider = { stats: () => null };
+
+/**
+ * Scans an mehreren Tagen, damit es einen Normalpreis gibt: prices[k] pro Item, im
+ * Tagesabstand, der letzte Wert ist der neueste Scan bei `lastTs`.
+ */
+export function seedHistory(
+  repo: Repo,
+  realm: string,
+  lastTs: number,
+  items: Array<{ itemId: number; prices: number[]; quantity?: number; name?: string; classId?: number }>,
+): void {
+  const n = Math.max(...items.map((i) => i.prices.length));
+  for (let k = 0; k < n; k++) {
+    const ts = lastTs - (n - 1 - k) * DAY;
+    repo.insertScan(
+      realm,
+      "test",
+      ts,
+      items
+        .filter((i) => i.prices[k] !== undefined)
+        .map((i) => ({
+          itemId: i.itemId,
+          minBuyout: i.prices[k]!,
+          quantity: i.quantity ?? 20,
+          ...(i.name ? { name: i.name } : {}),
+          ...(i.classId !== undefined ? { classId: i.classId } : {}),
+        })),
+    );
+  }
+}

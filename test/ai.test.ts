@@ -12,10 +12,10 @@ import { openDatabase } from "../src/db/database.ts";
 import { Repo } from "../src/db/repo.ts";
 import { aiPredictions, mergePredictions } from "../src/engine/ai.ts";
 import type { Prediction } from "../src/engine/predict.ts";
-import { predictionsFor } from "../src/engine/run.ts";
+import { predictionsFor, signalsFor } from "../src/engine/run.ts";
 import { toAddonLua } from "../src/export/lua.ts";
 import { LiveHub } from "../src/live/hub.ts";
-import { DAY, fakePrices } from "./fixtures.ts";
+import { DAY, fakePrices, seedHistory } from "./fixtures.ts";
 
 const NOW = Date.parse("2026-11-15T12:00:00Z");
 const HOUR = 3_600_000;
@@ -555,7 +555,12 @@ describe("runAnalysis gegen nachgebaute Claude-API", () => {
     expect(by.has(8846)).toBe(false); // KI sagt flat, Regel für Gromsblut entfällt
     expect(by.get(13463)?.source).toBe("rules"); // Traumblatt hat die KI nicht gesehen
 
-    const lua = toAddonLua(preds, { realm: REALM, generatedAt: NOW });
+    // Data.lua: Handelssignale mit der KI-Prognose dahinter (braucht ein paar Tage Historie)
+    const latest = repo.latestScanTs(REALM)!;
+    seedHistory(repo, REALM, latest - 3 * 3_600_000, [{ itemId: 13466, prices: [3000, 3000, 3000] }]);
+    const meta = { realm: REALM, generatedAt: NOW, margin: config.tradeMargin, minProfit: config.tradeMinProfit, ahCut: config.ahCut };
+    const lua = toAddonLua(signalsFor({ repo, knowledge: forever, config }, REALM, NOW), meta);
+    expect(lua).toContain("[13466] = {");
     expect(lua).toContain('src = "ai"');
     expect(lua).toContain('why = "Gilden stocken ein."');
 

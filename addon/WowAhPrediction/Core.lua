@@ -4,12 +4,15 @@ ns.MAX_SCANS = 5
 ns.STALE_HOURS = 24
 
 ns.ACTION = {
-  buy = { label = "KAUFEN", color = "ff33dd55" },
   sell = { label = "VERKAUFEN", color = "ffff5544" },
-  hold = { label = "HALTEN", color = "ffffcc33" },
-  avoid = { label = "MEIDEN", color = "ff999999" },
-  watch = { label = "BEOBACHTEN", color = "ffaaaaaa" },
+  buy = { label = "KAUFEN", color = "ff33dd55" },
+  invest = { label = "INVESTIEREN", color = "ff5aa9ff" },
+  watch = { label = "NORMAL", color = "ffaaaaaa" },
 }
+
+-- Wie auf dem Server (src/engine/market.ts): Verkaufen rechnet höchstens mit dem
+-- Doppelten vom Normalpreis, bei dünnem Angebot (unter 25 % der üblichen Menge) mit 1,5.
+local SALE_CAP, THIN_SALE_CAP, THIN = 2, 1.5, 0.25
 
 function ns.print(msg)
   DEFAULT_CHAT_FRAME:AddMessage("|cff9333eaAH-Prognose|r: " .. msg)
@@ -59,9 +62,12 @@ function ns.pct(x)
   return (p >= 0 and "+" or "") .. p .. " %"
 end
 
-function ns.predictionsFor(itemId)
+-- Eintrag aus Data.lua: Normalpreis, Schwellen (buy = Kaufen bis, sell = Verkaufen ab,
+-- invest = Investieren bis), Prognose (ai), Kategorie
+function ns.entry(itemId)
   local data = WAHP_DATA
-  return data and data.items and data.items[itemId]
+  local e = data and data.version == 2 and data.items and data.items[itemId]
+  return e and e.normal and e or nil
 end
 
 function ns.dataAgeHours(now)
@@ -76,47 +82,89 @@ local function colored(action)
 end
 ns.colored = colored
 
--- Was eine Empfehlung pro Stück wert ist (Kupfer × Änderung × Sicherheit), wie auf dem Server
-function ns.worth(p)
-  local rel = p.action == "buy" and (p.netUpside or 0) or math.abs(p.impact or 0)
-  return (p.current or 1) * math.max(0, rel) * (p.confidence or 0)
-end
-
 function ns.itemCount(itemId)
   if C_Item and C_Item.GetItemCount then return C_Item.GetItemCount(itemId, true) or 0 end
   if GetItemCount then return GetItemCount(itemId, true) or 0 end
   return 0
 end
 
-local BAG_ORDER = { sell = 1, hold = 2, avoid = 3, buy = 4, watch = 5 }
+-- Der eigene, neueste Scan, wenn er frischer ist als die Preise in Data.lua. Dann zählen
+-- seine Preise: So stimmen die Listen sofort nach dem Scannen, ohne auf den Server zu warten.
+function ns.freshScan()
+  local scans = WAHP_DB and WAHP_DB.scans
+  local last = scans and scans[#scans]
+  local data = WAHP_DATA
+  if last and last.items and data and (last.scannedAt or 0) > (data.scannedAt or 0) then return last end
+end
 
--- Listen fürs Fenster und /wahp list. tab: "sell", "buy" oder "bags" (was du besitzt),
--- query: Teil des Namens, filter: Funktion aus ns.categoryFilter (nil = alle).
--- Ergebnis: { itemId, p, count }, Wertvollstes zuerst.
+-- Bewertet ein Item jetzt: Preis (aus dem frischen Scan oder Data.lua), Aktion, Gewinn pro
+-- Stück, Abstand zum Normalpreis. scan = ns.freshScan() (einmal holen, nicht pro Item).
+function ns.evaluate(itemId, e, scan)
+  local r = { itemId = itemId, e = e, fresh = scan ~= nil }
+  local qty
+  if scan then
+    local it = scan.items[itemId]
+    if it then r.price, qty = it.mkt or it.min, it.q end
+  else
+    r.price, qty = e.now, e.qty
+  end
+  if not r.price or not e.normal or e.normal <= 0 then return r end
+  local keep = 1 - ((WAHP_DATA and WAHP_DATA.ahCut) or 0.05)
+  r.thin = (e.usualQty or 0) > 0 and (qty or 0) < THIN * e.usualQty
+  local sale = math.min(r.price, e.normal * (r.thin and THIN_SALE_CAP or SALE_CAP))
+  r.sale = sale
+  if e.sell and sale >= e.sell then
+    r.action, r.profit = "sell", (sale - e.normal) * keep
+  elseif e.buy and r.price <= e.buy then
+    r.action, r.profit = "buy", e.normal * keep - r.price
+  elseif e.invest and r.price <= e.invest then
+    r.action, r.profit = "invest", (e.target or e.normal) * keep - r.price
+  end
+  r.vs = r.price / e.normal - 1
+  return r
+end
+
+-- Gold pro Stück, gewichtet mit der Sicherheit: so wird sortiert
+local function worth(r)
+  return math.max(0, r.profit or 0) * (r.e.conf or 0.5)
+end
+ns.worth = worth
+
+local BAG_ORDER = { sell = 1, buy = 2, invest = 3 }
+
+-- Listen fürs Fenster und /wahp list. tab: "sell", "buy", "invest" oder "bags" (was du
+-- besitzt), query: Teil des Namens, filter: Funktion aus ns.categoryFilter (nil = alle).
+-- Ergebnis: Bewertungen (ns.evaluate) mit count bei "bags", Wertvollstes zuerst.
 function ns.collect(tab, query, filter)
   local data = WAHP_DATA
   local out = {}
-  if not data or not data.items then return out end
+  if not data or data.version ~= 2 or not data.items then return out end -- alte Data.lua: erst nach dem Companion-Update
   query = query and query ~= "" and string.lower(query) or nil
-  for itemId, preds in pairs(data.items) do
-    local p = preds[1]
-    local catOk = p ~= nil and (not filter or filter(p))
-    if p and catOk and (not query or string.find(string.lower(p.name or ""), query, 1, true)) then
+  local scan = ns.freshScan()
+  for itemId, e in pairs(data.items) do
+    if (not filter or filter(e)) and (not query or string.find(string.lower(e.name or ""), query, 1, true)) then
       if tab == "bags" then
         local count = ns.itemCount(itemId)
-        if count > 0 then out[#out + 1] = { itemId = itemId, p = p, count = count } end
-      elseif p.action == tab then
-        out[#out + 1] = { itemId = itemId, p = p }
+        if count > 0 then
+          local r = ns.evaluate(itemId, e, scan)
+          r.count = count
+          out[#out + 1] = r
+        end
+      else
+        local r = ns.evaluate(itemId, e, scan)
+        if r.action == tab then out[#out + 1] = r end
       end
     end
   end
   table.sort(out, function(a, b)
     if tab == "bags" then
-      local oa, ob = BAG_ORDER[a.p.action] or 9, BAG_ORDER[b.p.action] or 9
+      local oa, ob = BAG_ORDER[a.action] or 9, BAG_ORDER[b.action] or 9
       if oa ~= ob then return oa < ob end
-      return ns.worth(a.p) * a.count > ns.worth(b.p) * b.count
+      local va, vb = (a.price or 0) * a.count, (b.price or 0) * b.count
+      if va ~= vb then return va > vb end
+      return a.itemId < b.itemId
     end
-    local wa, wb = ns.worth(a.p), ns.worth(b.p)
+    local wa, wb = worth(a), worth(b)
     if wa ~= wb then return wa > wb end
     return a.itemId < b.itemId
   end)
@@ -126,35 +174,37 @@ end
 function ns.printList()
   local data = WAHP_DATA
   if not data or not data.items then
-    ns.print("Noch keine Prognose-Daten. Läuft der Companion?")
+    ns.print("Noch keine Daten. Läuft der Companion?")
     return
   end
-  local rows = {}
-  for _, tab in ipairs({ "sell", "buy" }) do
-    for _, r in ipairs(ns.collect(tab)) do rows[#rows + 1] = r end
+  local shown = 0
+  for _, tab in ipairs({ "sell", "buy", "invest" }) do
+    local list = ns.collect(tab, nil, ns.categoryFilter("focus"))
+    if #list > 0 then
+      ns.print(("%s: %d im Fokus"):format(colored(tab), #list))
+      for i = 1, math.min(5, #list) do
+        local r = list[i]
+        local link = select(2, ns.getItemInfo(r.itemId))
+        ns.print(("  %s  %s, %s"):format(link or r.e.name or ("Item " .. r.itemId), ns.coinString(math.floor(r.price + 0.5)), ns.profitText(r)))
+        shown = shown + 1
+      end
+    end
   end
-  if #rows == 0 then
-    ns.print("Gerade keine Kauf- oder Verkaufssignale.")
-    return
-  end
-  ns.print(("%d Signale für %s:"):format(#rows, data.realm or "?"))
-  for i = 1, math.min(10, #rows) do
-    local r = rows[i]
-    local link = select(2, ns.getItemInfo(r.itemId))
-    local name = link or r.p.name or ("Item " .. r.itemId)
-    local deadline = r.p.action == "buy" and r.p.buyUntil or r.p.sellTo
-    local falling = (r.p.impact or 0) < 0
-    local change = falling and ("fällt " .. ns.pct(r.p.impact)) or ns.pct(r.p.netUpside)
-    ns.print(("  %s %s  %s%s"):format(colored(r.p.action), name, change, deadline and (", bis " .. ns.shortDate(deadline)) or ""))
-  end
+  if shown == 0 then ns.print("Gerade nichts zu tun: keine Kauf- oder Verkaufssignale im Fokus.") end
+end
+
+-- "+7g 20s/Stk" (Gewinn pro Stück nach AH-Gebühr)
+function ns.profitText(r)
+  if not r.profit or r.profit <= 0 then return "" end
+  return "+" .. ns.coinString(math.floor(r.profit + 0.5)) .. "/Stk"
 end
 
 function ns.printStatus()
   local age = ns.dataAgeHours()
   if age then
-    ns.print(("Prognosen für %s, %.1f h alt."):format(WAHP_DATA.realm or "?", age))
+    ns.print(("Daten für %s, %.1f h alt."):format(WAHP_DATA.realm or "?", age))
   else
-    ns.print("Keine Prognose-Daten geladen.")
+    ns.print("Keine Daten geladen.")
   end
   local scans = WAHP_DB and WAHP_DB.scans or {}
   local last = scans[#scans]
@@ -167,9 +217,9 @@ end
 
 local function help()
   ns.print("Befehle:")
-  ns.print("  /wahp         Fenster mit Verkaufen, Kaufen, Taschen und Scan-Knopf")
+  ns.print("  /wahp         Fenster: Verkaufen, Kaufen, Investieren, Taschen, Scan-Knopf")
   ns.print("  /wahp scan    AH komplett scannen (Auktionshaus muss offen sein)")
-  ns.print("  /wahp list    Aktuelle Kauf-/Verkaufssignale im Chat")
+  ns.print("  /wahp list    Was sich jetzt lohnt, im Chat")
   ns.print("  /wahp status  Alter der Daten und letzter Scan")
   ns.print("  /wahp auto    Fenster am Auktionshaus automatisch öffnen an/aus")
 end

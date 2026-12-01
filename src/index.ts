@@ -2,7 +2,7 @@ import { forever } from "../knowledge/forever/index.ts";
 import { runAnalysis } from "./ai/analyze.ts";
 import { createClient } from "./ai/provider.ts";
 import { maybeSendWeeklyDigest } from "./digest.ts";
-import { iconsFor, resolveIcons } from "./icons.ts";
+import { iconsFor, resolveIcons, resolveVendors } from "./icons.ts";
 import { startServer } from "./api/server.ts";
 import { loadConfig } from "./config.ts";
 import { openDatabase } from "./db/database.ts";
@@ -31,6 +31,9 @@ async function warmIcons(itemIds: number[]): Promise<void> {
     if (rereadAll) repo.setMeta("crate_needs_version", "2");
     const found = await resolveIcons(repo, itemIds, { max: 300 });
     if (found > 0) console.log(`[icons] ${found} Icons von Wowhead geholt`);
+    // Händlerpreise (ändern sich nie): erst die Items mit Signal, dann nach und nach alle aus den Scans
+    const vendors = await resolveVendors(repo, [...itemIds, ...repo.recentItemIds(Date.now() - 2 * 86_400_000)], { max: 800 });
+    if (vendors > 0) console.log(`[vendor] ${vendors} Händlerpreise von Wowhead geholt`);
   } catch (err) {
     console.warn("[icons] fehlgeschlagen:", err instanceof Error ? err.message : err);
   } finally {
@@ -53,7 +56,7 @@ async function tick(): Promise<void> {
         }
       }
     }
-    console.log(`[engine] ${predictions} Prognosen, ${alerts.length} neue Alerts`);
+    console.log(`[engine] ${predictions} Signale, ${alerts.length} neue Alerts`);
     void warmIcons(signalItemIds);
     if (config.discordWebhookUrl) {
       const sent = await maybeSendWeeklyDigest({ repo, knowledge, config });

@@ -5,13 +5,13 @@ import { byWorth } from "./rank.ts";
 export const TOP_N = 10;
 
 /**
- * Gewinner und Verlierer der Woche aus den Prognosen: was am meisten steigen soll
- * (jetzt kaufen) und was am meisten fallen soll (jetzt verkaufen). Sortiert nach
- * Gold pro Stück, damit oben echte Werte stehen statt Kleinkram mit großen Prozenten.
+ * Die besten Signale: Kaufen (jetzt billig oder vor einem Event investieren) und
+ * Verkaufen. Sortiert nach Gold pro Stück, damit oben echte Werte stehen statt
+ * Kleinkram mit großen Prozenten.
  */
 export function weeklyTop(predictions: Prediction[], n = TOP_N): { winners: Prediction[]; losers: Prediction[] } {
   return {
-    winners: predictions.filter((p) => p.action === "buy").sort(byWorth).slice(0, n),
+    winners: predictions.filter((p) => p.action === "buy" || p.action === "invest").sort(byWorth).slice(0, n),
     losers: predictions.filter((p) => p.action === "sell").sort(byWorth).slice(0, n),
   };
 }

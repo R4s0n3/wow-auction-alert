@@ -12,6 +12,10 @@ export interface Config {
   minUpside: number;
   minConfidence: number;
   ahCut: number;
+  /** Handelssignale: Mindest-Gewinn nach AH-Gebühr beim Kaufen und Investieren (0.2 = 20 %) */
+  tradeMargin: number;
+  /** Handelssignale: Mindest-Gewinn pro Stück in Kupfer beim Kaufen und Investieren */
+  tradeMinProfit: number;
   /**
    * KI-Analyse (Claude), direkt bei Anthropic oder über OpenRouter. Ohne AI_PROVIDER
    * wird OpenRouter genommen, wenn nur OPENROUTER_API_KEY gesetzt ist. Den
@@ -89,6 +93,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     minUpside: num(env.MIN_UPSIDE, 0.15),
     minConfidence: num(env.MIN_CONFIDENCE, 0.25),
     ahCut: 0.05,
+    tradeMargin: num(env.TRADE_MARGIN, 0.2),
+    tradeMinProfit: Math.round(num(env.TRADE_MIN_PROFIT, 500)),
     aiProvider: provider(env),
     openrouterApiKey: env.OPENROUTER_API_KEY ?? "",
     aiModel: env.AI_MODEL || "claude-opus-5-5",

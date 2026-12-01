@@ -1,10 +1,11 @@
 import type { Action, Prediction } from "../engine/predict.ts";
 import { byWorth } from "../engine/rank.ts";
-import { predictionsFor } from "../engine/run.ts";
-import { movers, weeklyTop, type Mover } from "../engine/weekly.ts";
+import { signalsFor } from "../engine/run.ts";
+import { movers, type Mover } from "../engine/weekly.ts";
 import { categorize, CATEGORIES, dropped, VIEWS } from "../categories.ts";
+import { formatGold } from "../format.ts";
 import { iconUrl, resolveIcons, wowheadUrl } from "../icons.ts";
-import { dots, usesHint } from "../live/discord.ts";
+import { aiDriven, dots, shortGold, usesHint } from "../live/discord.ts";
 import type { AppContext } from "./server.ts";
 
 const esc = (s: string) =>
@@ -28,22 +29,75 @@ function coins(copper: number): string {
 }
 
 const FIRST = 48; // so viele Karten pro Liste sofort, der Rest mit "Mehr anzeigen" oder Suche
+const TOP = 10;
 
 type Meta = Map<number, { icon: string | null; quality: number | null }>;
+
+/** Badge: wie weit über oder unter normal; beim Investieren und bei erwartetem Verfall die Prognose */
+function badgeOf(p: Prediction): string {
+  const m = p.market;
+  if (!m) return p.action === "buy" ? pct(p.netUpside) : p.impact < 0 ? pct(p.impact) : "Peak";
+  if (p.action === "invest") return pct((m.target ?? m.normal) / m.normal - 1);
+  if (m.reason === "drop") return pct(p.forecast?.change ?? 0);
+  return pct(p.impact);
+}
+
+/** Preis jetzt und wohin: beim Kaufen zum Normalpreis, beim Investieren zum Ziel, beim Verkaufen "sonst" */
+function priceLine(p: Prediction): string {
+  const m = p.market;
+  if (!m || p.currentPrice === null) return p.currentPrice === null ? "" : coins(p.currentPrice);
+  const arrow = `<span class="arrow">→</span>`;
+  if (p.action === "buy") return `${coins(p.currentPrice)} ${arrow} ${coins(m.normal)}`;
+  if (p.action === "invest" || m.reason === "drop") return `${coins(p.currentPrice)} ${arrow} ${coins(m.target ?? m.normal)}`;
+  return `${coins(p.currentPrice)} <span class="usual">sonst ${coins(m.normal)}</span>`;
+}
+
+/** Ein, zwei Sätze, warum. Bei Prognosen deren Begründung, sonst aus den Preisen. */
+export function explain(p: Prediction): string {
+  const m = p.market;
+  if (!m) return p.drivers[0]?.reason ?? p.eventName;
+  const off = Math.abs(Math.round(p.impact * 100));
+  const g = shortGold;
+  const why = p.forecast?.reason ?? "";
+  switch (m.reason) {
+    case "dip":
+      return `${off} % unter dem Normalpreis (${g(m.normal)}). Zum Normalpreis wieder eingestellt bleiben nach AH-Gebühr ${g(m.profit ?? 0)} pro Stück.`;
+    case "spike":
+      return `${off} % über dem Normalpreis (${g(m.normal)}). Jetzt verkaufen bringt ${g(m.profit ?? 0)} pro Stück mehr als sonst.`;
+    case "thin":
+      return `Kaum Angebot (${m.quantity} statt sonst etwa ${m.usualQty}). Teurer einstellen als sonst (${g(m.normal)}), aber nicht zu den Mondpreisen der letzten Auktionen.`;
+    case "drop":
+      return `${p.forecast?.source === "ai" ? "KI" : "Prognose"} erwartet ${pct(p.forecast?.change ?? 0)}. ${why}`.trim();
+    case "peak":
+      return `Das Event läuft, der Preis ist nahe am erwarteten Hoch. ${why}`.trim();
+    case "event":
+      return `${why} Kauf jetzt bringt am Ziel nach AH-Gebühr ${g(m.profit ?? 0)} pro Stück.`.trim();
+  }
+  if (m.noBuy === "falling") return `Fällt seit Tagen (${pct(m.trend ?? 0)}), deshalb kein Kaufsignal.`;
+  return `Normalpreis ${g(m.normal)}.`;
+}
+
+/** Was hinter einem Signal aus einer Prognose steckt, als fette Überschrift */
+const headline = (p: Prediction) =>
+  p.market && (p.market.reason === "drop" || p.market.reason === "peak" || p.market.reason === "event") ? p.forecast?.event || p.eventName : "";
+
+/** Gewinn pro Stück, Frist (Investieren), Sicherheit, KI */
+function metaLine(p: Prediction): string {
+  const m = p.market;
+  const gain = m?.profit && m.profit > 0 ? `<span class="gain">+${coins(m.profit)}/Stk</span>` : "";
+  const until = p.action === "invest" && p.buyUntil ? `<span>⏳ ${shortDate(p.buyUntil)}</span>` : "";
+  const ai = aiDriven(p) || p.source === "ai" ? `<span class="ai" title="KI-Prognose">🤖</span>` : "";
+  return `${catTag(p)}${gain}${until}<span class="dots" title="Sicherheit ${Math.round(p.confidence * 100)} %">${dots(p.confidence)}</span>${ai}`;
+}
+
+function whyBlock(p: Prediction): string {
+  const h = headline(p);
+  return `<p class="why">${h ? `<b>${esc(h)}</b> ` : ""}${esc(explain(p))}${p.uses?.length ? `<br><span class="needs">Verlangt von: ${esc(p.uses.join(", "))}</span>` : ""}</p>`;
+}
 
 function card(p: Prediction, meta: Meta): string {
   const m = meta.get(p.itemId);
   const quality = m?.quality ?? 1;
-  const badge = p.action === "buy" ? pct(p.netUpside) : p.impact < 0 ? pct(p.impact) : "Peak";
-  const price =
-    p.currentPrice === null
-      ? ""
-      : p.expectedPeakPrice !== null && !(p.action === "sell" && p.impact >= 0)
-        ? `${coins(p.currentPrice)} <span class="arrow">→</span> ${coins(p.expectedPeakPrice)}`
-        : coins(p.currentPrice);
-  const until = p.action === "buy" ? p.buyUntil : p.sellTo;
-  const deadline = until ? `⏳ ${shortDate(until)}` : p.action === "sell" ? "⏳ jetzt" : "";
-  const why = p.drivers[0] ? (p.source === "ai" ? p.drivers[0].reason : `${p.drivers[0].chain}. ${p.drivers[0].reason}`) : p.eventName;
   const icon = m?.icon
     ? `<img class="icon" src="${iconUrl(m.icon, "large")}" alt="" loading="lazy" width="48" height="48">`
     : `<span class="icon none">${esc(p.itemName.slice(0, 1))}</span>`;
@@ -51,11 +105,11 @@ function card(p: Prediction, meta: Meta): string {
   const views = VIEWS.filter((v) => v.test(p)).map((v) => v.key).join(" ");
   return `<article class="card ${p.action}" data-name="${esc(p.itemName.toLowerCase())}" data-views="${views}">
   <a class="item q${quality}" href="${wowheadUrl(p.itemId)}" target="_blank" rel="noopener">${icon}<span class="name">${esc(p.itemName)}</span></a>
-  <span class="badge">${badge}</span>
-  <div class="price">${price}</div>
-  <div class="meta">${catTag(p)}${deadline}<span class="dots" title="Sicherheit ${Math.round(p.confidence * 100)} %">${dots(p.confidence)}</span>${p.source === "ai" ? `<span class="ai" title="KI-Prognose">🤖</span>` : ""}</div>
+  <span class="badge">${badgeOf(p)}</span>
+  <div class="price">${priceLine(p)}</div>
+  <div class="meta">${metaLine(p)}</div>
   ${use ? `<div class="use" title="${esc((p.uses ?? []).join(", "))}">${esc(use)}</div>` : ""}
-  <p class="why"><b>${esc(p.eventName)}</b> ${esc(why)}${p.uses?.length ? `<br><span class="needs">Verlangt von: ${esc(p.uses.join(", "))}</span>` : ""}</p>
+  ${whyBlock(p)}
 </article>`;
 }
 
@@ -73,27 +127,17 @@ function iconTag(itemId: number, name: string, meta: Meta, size = 40): string {
     : `<span class="icon none">${esc(name.slice(0, 1))}</span>`;
 }
 
-/** Eine Rangliste: Platz, Icon, Name, Badge, darunter Preis, Frist, Sicherheit. Klick zeigt die Begründung. */
+/** Eine Rangliste: Platz, Icon, Name, Badge, darunter Preis, Gewinn, Sicherheit. Klick zeigt die Begründung. */
 function topList(title: string, hint: string, action: Action, list: Prediction[], meta: Meta): string {
-  const rows = list.map((p, i) => {
-    const badge = p.action === "buy" ? pct(p.netUpside) : p.impact < 0 ? pct(p.impact) : "Peak";
-    const price =
-      p.currentPrice === null
-        ? ""
-        : p.expectedPeakPrice !== null && !(p.action === "sell" && p.impact >= 0)
-          ? `${coins(p.currentPrice)} <span class="arrow">→</span> ${coins(p.expectedPeakPrice)}`
-          : coins(p.currentPrice);
-    const until = p.action === "buy" ? p.buyUntil : p.sellTo;
-    const deadline = until ? `⏳ ${shortDate(until)}` : p.action === "sell" ? "⏳ jetzt" : "";
-    const why = p.drivers[0] ? (p.source === "ai" ? p.drivers[0].reason : `${p.drivers[0].chain}. ${p.drivers[0].reason}`) : p.eventName;
-    return `<li class="rank">
+  const rows = list.map(
+    (p, i) => `<li class="rank">
       <span class="pos">${i + 1}</span>
       <a class="item q${meta.get(p.itemId)?.quality ?? 1}" href="${wowheadUrl(p.itemId)}" target="_blank" rel="noopener">${iconTag(p.itemId, p.itemName, meta)}<span class="name">${esc(p.itemName)}</span></a>
-      <span class="badge">${badge}</span>
-      <div class="sub">${catTag(p)}<span class="price">${price}</span>${deadline ? `<span>${deadline}</span>` : ""}<span class="dots" title="Sicherheit ${Math.round(p.confidence * 100)} %">${dots(p.confidence)}</span>${usesHint(p) ? `<span class="use">${esc(usesHint(p)!)}</span>` : ""}</div>
-      <p class="why"><b>${esc(p.eventName)}</b> ${esc(why)}${p.uses?.length ? `<br><span class="needs">Verlangt von: ${esc(p.uses.join(", "))}</span>` : ""}</p>
-    </li>`;
-  });
+      <span class="badge">${badgeOf(p)}</span>
+      <div class="sub"><span class="price">${priceLine(p)}</span>${metaLine(p)}${usesHint(p) ? `<span class="use">${esc(usesHint(p)!)}</span>` : ""}</div>
+      ${whyBlock(p)}
+    </li>`,
+  );
   return `<section class="top ${action}"><h2>${title}<span>${hint}</span></h2>${
     rows.length ? `<ol>${rows.join("")}</ol>` : `<p class="empty">Gerade nichts.</p>`
   }</section>`;
@@ -125,7 +169,7 @@ function grid(list: Prediction[], meta: Meta): string {
 
 const STYLE = `
 :root { color-scheme: dark; --bg: #0e1014; --panel: #161920; --card: #1b1f27; --line: #2a2f3a; --fg: #ecebe8; --muted: #9298a2;
-  --red: #ff5f52; --green: #3ddc84; --gold: #f2c94c; --silver: #c9ced6; --copper: #d58a54; --accent: #e0a25a; }
+  --red: #ff5f52; --green: #3ddc84; --blue: #5aa9ff; --gold: #f2c94c; --silver: #c9ced6; --copper: #d58a54; --accent: #e0a25a; }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.45 system-ui, sans-serif; }
 main { max-width: 1100px; margin: 0 auto; padding: 24px 16px 56px; }
@@ -147,6 +191,7 @@ h1 { font-size: 1.35rem; margin: 0; display: flex; align-items: center; gap: 10p
 .card { position: relative; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 12px 10px; cursor: pointer;
   border-left: 3px solid var(--red); transition: border-color .15s, transform .15s; }
 .card.buy { border-left-color: var(--green); }
+.card.invest { border-left-color: var(--blue); }
 .card:hover { border-color: #3a4150; transform: translateY(-1px); }
 .card.later, .card.hide { display: none; }
 .showall .card.later { display: block; }
@@ -185,6 +230,7 @@ h1 { font-size: 1.35rem; margin: 0; display: flex; align-items: center; gap: 10p
 .muted { color: var(--muted); }
 code { background: var(--panel); padding: 1px 6px; border-radius: 6px; }
 .duo { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 14px; margin: 16px 0; }
+.trio { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; margin: 16px 0; }
 .top { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px 14px 6px; border-top: 3px solid var(--green); }
 .top.sell { border-top-color: var(--red); }
 .top h2, .moved h3 { margin: 0 0 10px; font-size: 1.05rem; display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
@@ -203,6 +249,12 @@ code { background: var(--panel); padding: 1px 6px; border-radius: 6px; }
 .rank.open .why { display: block; }
 .sell .badge { color: var(--red); background: rgba(255, 95, 82, .12); }
 .buy .badge { color: var(--green); background: rgba(61, 220, 132, .12); }
+.invest .badge { color: var(--blue); background: rgba(90, 169, 255, .12); }
+.top.invest { border-top-color: var(--blue); }
+.gain { color: var(--green); font-weight: 600; }
+.sell .gain { color: var(--gold); }
+.usual { color: var(--muted); font-weight: 500; margin-left: 6px; font-size: .9em; }
+.rules { color: var(--muted); font-size: .85rem; margin: 10px 0 0; }
 .sect { font-size: 1rem; color: var(--muted); margin: 22px 0 0; }
 .moved { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; }
 .moved li { display: grid; grid-template-columns: 1fr auto; column-gap: 10px; align-items: center; padding: 6px 0; border-top: 1px solid var(--line); }
@@ -264,7 +316,8 @@ filter();
 
 /**
  * Startseite. Ohne Leserecht nur "läuft" und ein Feld für den READ_TOKEN.
- * Mit Leserecht: Verkaufen und Kaufen als Karten mit Icons, Suche, Wowhead-Tooltips.
+ * Mit Leserecht: Jetzt verkaufen, jetzt kaufen und investieren als Karten mit Icons,
+ * Suche, Wowhead-Tooltips.
  */
 export function homePage(ctx: AppContext, req: Request, allowed: boolean): Response {
   const token = new URL(req.url).searchParams.get("token");
@@ -291,22 +344,24 @@ export function homePage(ctx: AppContext, req: Request, allowed: boolean): Respo
     if (!main) {
       body = `<p class="muted">Noch kein Scan. Im Spiel am Auktionshaus <code>/wahp</code> öffnen und scannen, der Companion lädt ihn hoch.</p>`;
     } else {
-      const predictions = predictionsFor(ctx, main.realm, (ctx.now ?? Date.now)());
-      const pick = (a: Action) => predictions.filter((p) => p.action === a).sort(byWorth);
+      const now = (ctx.now ?? Date.now)();
+      const signals = signalsFor(ctx, main.realm, now);
+      const pick = (a: Action) => signals.filter((p) => p.action === a).sort(byWorth);
       const sells = pick("sell");
       const buys = pick("buy");
-      const ids = [...sells, ...buys].map((p) => p.itemId);
+      const invests = pick("invest");
+      const ids = [...sells, ...buys, ...invests].map((p) => p.itemId);
       const meta = ctx.repo.itemMeta(ids);
       // Fehlende Icons im Hintergrund holen, beim nächsten Laden sind sie da
       const missing = ids.filter((id) => !meta.get(id)?.icon);
       if (missing.length > 0) void resolveIcons(ctx.repo, missing, { max: 120, fetchImpl: ctx.iconFetch }).catch(() => {});
-      // Echte Bewegung aus den Scans, mit Kategorie (BoE-Ausrüstung raus) und Namen wie bei den Prognosen
-      const market = ctx.repo.marketItems(main.realm, (ctx.now ?? Date.now)());
+      // Echte Bewegung aus den Scans, mit Kategorie (BoE-Ausrüstung raus) und Namen wie bei den Signalen
+      const market = ctx.repo.marketItems(main.realm, now);
       const facts = ctx.repo.itemFacts(market.map((i) => i.itemId));
       const needs = ctx.repo.factionNeeds();
       const known = new Map<number, string>([
         ...ctx.knowledge.items.map((i) => [i.id, i.name] as [number, string]),
-        ...predictions.map((p) => [p.itemId, p.itemName] as [number, string]),
+        ...signals.map((p) => [p.itemId, p.itemName] as [number, string]),
       ]);
       for (const i of market) {
         const f = facts.get(i.itemId);
@@ -319,18 +374,21 @@ export function homePage(ctx: AppContext, req: Request, allowed: boolean): Respo
       const movedAll = [...allMoved.up, ...allMoved.down];
       const movedMeta = ctx.repo.itemMeta(movedAll.map((m) => m.itemId));
       const byId = new Map(relevant.map((i) => [i.itemId, i]));
-      const count = (v: (typeof VIEWS)[number]) => predictions.filter((p) => v.test(p) && (p.action === "buy" || p.action === "sell")).length;
+      const active = new Set<Action>(["buy", "sell", "invest"]);
+      const count = (v: (typeof VIEWS)[number]) => signals.filter((p) => v.test(p) && active.has(p.action)).length;
       const views = VIEWS.map((v, i) => {
-        const top = weeklyTop(predictions.filter(v.test));
+        const inView = (list: Prediction[]) => list.filter(v.test).slice(0, TOP);
         const moved = movers(relevant.filter((m) => v.test({ category: byId.get(m.itemId)?.kind, uses: byId.get(m.itemId)?.uses })));
         return `<div class="catview" data-view="${v.key}"${i === 0 ? "" : " hidden"}>
-          <div class="duo">
-            ${topList("📈 Gewinner der Woche", "jetzt kaufen", "buy", top.winners, meta)}
-            ${topList("📉 Verlierer der Woche", "jetzt verkaufen", "sell", top.losers, meta)}
+          <div class="trio">
+            ${topList("💰 Jetzt verkaufen", "teurer als sonst", "sell", inView(sells), meta)}
+            ${topList("🛒 Jetzt kaufen", "billiger als sonst", "buy", inView(buys), meta)}
+            ${topList("📈 Investieren", "vor einem Event", "invest", inView(invests), meta)}
           </div>
           ${moverLists(moved, movedMeta)}
         </div>`;
       });
+      const rules = `Kaufen ab ${Math.round(ctx.config.tradeMargin * 100)} % und ${formatGold(ctx.config.tradeMinProfit)} Gewinn pro Stück nach AH-Gebühr. Normalpreis aus den Scans der letzten zwei Wochen, jüngere Tage zählen mehr.`;
       body = `
         <div class="chips">
           <span class="chip">🌍 <b>${esc(main.realm)}</b></span>
@@ -338,21 +396,24 @@ export function homePage(ctx: AppContext, req: Request, allowed: boolean): Respo
           <span class="chip">🤖 <b>${main.assessed}</b> bewertet</span>
           ${brief ? `<span class="chip">📰 <a href="${link("/brief")}">Lagebericht ${when(brief.createdAt)}</a> · ${brief.sources.length} Quellen</span>` : ""}
         </div>
+        <p class="rules">${esc(rules)}</p>
         <nav class="cats" aria-label="Kategorien">${VIEWS.map(
           (v, i) => `<button class="catbtn" type="button" data-view="${v.key}" aria-pressed="${i === 0}">${`${v.emoji} ${v.label}`.trim()}<span class="n">${count(v)}</span></button>`,
         ).join("")}</nav>
         ${views.join("")}
-        <button class="all-toggle" type="button">🔎 Alle ${sells.length + buys.length} Signale durchsuchen</button>
+        <button class="all-toggle" type="button">🔎 Alle ${sells.length + buys.length + invests.length} Signale durchsuchen</button>
         <div class="all" hidden>
           <div class="bar">
             <div class="tabs" role="tablist">
-              <button class="tab" role="tab" aria-selected="true" data-panel="sell">🔴 Verkaufen<span class="n">${sells.length}</span></button>
-              <button class="tab" role="tab" aria-selected="false" data-panel="buy">🟢 Kaufen<span class="n">${buys.length}</span></button>
+              <button class="tab" role="tab" aria-selected="true" data-panel="sell">💰 Verkaufen<span class="n">${sells.length}</span></button>
+              <button class="tab" role="tab" aria-selected="false" data-panel="buy">🛒 Kaufen<span class="n">${buys.length}</span></button>
+              <button class="tab" role="tab" aria-selected="false" data-panel="invest">📈 Investieren<span class="n">${invests.length}</span></button>
             </div>
             <input class="search" type="search" placeholder="Item suchen …" aria-label="Item suchen">
           </div>
           <section class="panel active" id="sell">${grid(sells, meta)}</section>
           <section class="panel" id="buy">${grid(buys, meta)}</section>
+          <section class="panel" id="invest">${grid(invests, meta)}</section>
         </div>`;
     }
   }
