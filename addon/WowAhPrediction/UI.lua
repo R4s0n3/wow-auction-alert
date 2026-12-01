@@ -8,9 +8,18 @@ local _, ns = ...
 -- Bilder statt Text: Item-Icons und Münzen kommen aus dem Client, die Sicherheit
 -- ist ein Balken. Die WoW-Schrift kann keine Emojis, deshalb keine im Fenster.
 
-local W, H = 480, 636
+local W = 480
 local LIST_TOP = -96 -- unter Tabs und Kategorie-Leiste
 local ROWS, ROW_H = 8, 46
+-- Details unter der Liste. Die Begründung hat einen festen Kasten zwischen Preiszeile
+-- und Wowhead-Zeile: Was nicht reinpasst, endet mit "…" und steht ganz im Tooltip.
+-- So überlappt nichts, egal wie lang der Text ist.
+local DETAILS_TOP = LIST_TOP - 8 - ROWS * ROW_H -- Trennlinie unter der Liste
+local WHY_TOP = DETAILS_TOP - 74 -- unter Icon (40) und Preiszeile
+local WHY_HEIGHT = 86 -- 6 Zeilen: Event, "Verlangt von" und bis zu 4 Zeilen Begründung
+local WHY_SPACING = 2
+local LINK_BOTTOM, LINK_H = 42, 20 -- Wowhead-Zeile, direkt über Status und Scan-Knopf
+local H = -WHY_TOP + WHY_HEIGHT + 6 + LINK_H + LINK_BOTTOM
 local RELOAD_DELAY = 3
 local QUESTION_MARK = 134400 -- INV_Misc_QuestionMark
 local TABS = {
@@ -113,6 +122,22 @@ function ns.reload()
   if C_UI and C_UI.Reload then C_UI.Reload() else ReloadUI() end
 end
 
+-- Wie viele Zeilen in eine Höhe passen (Zeilenhöhe vom Client, sonst geschätzt)
+local function linesThatFit(fs, height, spacing)
+  local lineH = fs.GetLineHeight and fs:GetLineHeight()
+  if not lineH or lineH <= 0 then
+    local _, size = fs:GetFont()
+    lineH = (size or 10) * 1.15
+  end
+  return math.max(1, math.floor((height + spacing) / (lineH + spacing)))
+end
+
+-- Abgeschnitten? Kann der Client das nicht sagen, lieber den Tooltip zeigen.
+local function truncated(fs)
+  if fs.IsTruncated then return fs:IsTruncated() and true or false end
+  return true
+end
+
 -- Bausteine -------------------------------------------------------------------
 
 local function confidenceBar(parent)
@@ -210,23 +235,33 @@ function ui.updateDetails()
   if not f then return end
   local d = ui.details
   local r = selected()
+  local parts = { "icon", "name", "change", "prices", "why", "whyHover", "link", "linkLabel" }
   if not r then
     d.hint:Show()
-    for _, k in ipairs({ "icon", "name", "change", "prices", "why", "link", "linkLabel" }) do d[k]:Hide() end
+    for _, k in ipairs(parts) do d[k]:Hide() end
     d.conf:SetValue(0)
     for i = 1, 5 do d.conf[i]:Hide() end
+    d.full = nil
     return
   end
   local p = r.p
   d.hint:Hide()
-  for _, k in ipairs({ "icon", "name", "change", "prices", "why", "link", "linkLabel" }) do d[k]:Show() end
+  for _, k in ipairs(parts) do d[k]:Show() end
   for i = 1, 5 do d.conf[i]:Show() end
   d.icon:SetTexture(itemIcon(r.itemId))
   d.name:SetText(qualityHex(qualityOf(r.itemId)) .. (p.name or ("Item " .. r.itemId)) .. "|r")
   d.change:SetText(ns.colored(p.action) .. "   " .. ns.changeText(p) .. ("   |cffaaaaaa%d %% sicher|r"):format(math.floor((p.confidence or 0) * 100 + 0.5)))
   d.prices:SetText(ns.rowDetail(p, r.count or (ns.itemCount(r.itemId) > 0 and ns.itemCount(r.itemId) or nil)))
+  -- Event und "Verlangt von" sind kurz und stehen oben, die lange Begründung zuletzt:
+  -- Wird etwas abgeschnitten, dann nur deren Ende.
   local event = (p.src == "ai" and "KI: " or "") .. (p.event or "")
-  d.why:SetText("|cffffd100" .. event .. "|r" .. (p.why and ("\n" .. p.why) or "") .. (p.uses and ("\n|cffe0a25aVerlangt von: " .. p.uses .. "|r") or ""))
+  d.full = {}
+  if event ~= "" then d.full[#d.full + 1] = { event, 1, 0.82, 0, "|cffffd100" } end
+  if p.uses then d.full[#d.full + 1] = { "Verlangt von: " .. p.uses, 0.88, 0.64, 0.35, "|cffe0a25a" } end
+  if p.why then d.full[#d.full + 1] = { p.why, 1, 1, 1 } end
+  local lines = {}
+  for i, l in ipairs(d.full) do lines[i] = l[5] and (l[5] .. l[1] .. "|r") or l[1] end
+  d.why:SetText(table.concat(lines, "\n"))
   d.conf:SetValue(p.confidence)
   d.link:SetText(ns.wowheadUrl(r.itemId))
   d.link:SetCursorPosition(0)
@@ -421,19 +456,18 @@ local function build()
   -- Details
   local d = {}
   ui.details = d
-  local top = LIST_TOP - 8 - ROWS * ROW_H
   local line = f:CreateTexture(nil, "ARTWORK")
   line:SetColorTexture(1, 1, 1, 0.08)
-  line:SetPoint("TOPLEFT", 12, top)
+  line:SetPoint("TOPLEFT", 12, DETAILS_TOP)
   line:SetSize(W - 24, 1)
   d.hint = f:CreateFontString(nil, "OVERLAY", "GameFontDisable")
-  d.hint:SetPoint("TOPLEFT", 16, top - 14)
+  d.hint:SetPoint("TOPLEFT", 16, DETAILS_TOP - 14)
   d.hint:SetWidth(W - 32)
   d.hint:SetJustifyH("LEFT")
   d.hint:SetText("Klick auf ein Item für Begründung und Wowhead-Link.\nShift-Klick verlinkt es im Chat, Mausrad blättert.")
   d.icon = f:CreateTexture(nil, "ARTWORK")
   d.icon:SetSize(40, 40)
-  d.icon:SetPoint("TOPLEFT", 14, top - 10)
+  d.icon:SetPoint("TOPLEFT", 14, DETAILS_TOP - 10)
   d.name = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
   d.name:SetPoint("TOPLEFT", d.icon, "TOPRIGHT", 10, -1)
   d.name:SetPoint("RIGHT", f, "RIGHT", -14, 0)
@@ -441,20 +475,38 @@ local function build()
   d.change = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
   d.change:SetPoint("BOTTOMLEFT", d.icon, "BOTTOMRIGHT", 10, 1)
   d.conf = confidenceBar(f)
-  d.conf:SetPoint("TOPRIGHT", f, "TOPRIGHT", -54, top - 40)
+  d.conf:SetPoint("TOPRIGHT", f, "TOPRIGHT", -54, DETAILS_TOP - 40)
   d.prices = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   d.prices:SetPoint("TOPLEFT", d.icon, "BOTTOMLEFT", 0, -8)
+  -- Begründung: fester Kasten, oben bündig, endet über der Wowhead-Zeile
   d.why = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  d.why:SetPoint("TOPLEFT", d.prices, "BOTTOMLEFT", 0, -6)
-  d.why:SetWidth(W - 28)
+  d.why:SetPoint("TOPLEFT", f, "TOPLEFT", 14, WHY_TOP)
+  d.why:SetPoint("BOTTOMRIGHT", f, "TOPRIGHT", -14, WHY_TOP - WHY_HEIGHT)
   d.why:SetJustifyH("LEFT")
-  d.why:SetSpacing(2)
-  if d.why.SetMaxLines then d.why:SetMaxLines(4) end
+  d.why:SetJustifyV("TOP")
+  d.why:SetSpacing(WHY_SPACING)
+  if d.why.SetMaxLines then d.why:SetMaxLines(linesThatFit(d.why, WHY_HEIGHT, WHY_SPACING)) end
+  -- Abgeschnitten? Dann steht beim Drüberfahren alles im Tooltip
+  d.whyHover = CreateFrame("Frame", nil, f)
+  d.whyHover:SetAllPoints(d.why)
+  if d.whyHover.SetMouseMotionEnabled and d.whyHover.SetMouseClickEnabled then
+    d.whyHover:SetMouseMotionEnabled(true)
+    d.whyHover:SetMouseClickEnabled(false) -- Fenster lässt sich hier weiter ziehen
+  else
+    d.whyHover:EnableMouse(true)
+  end
+  d.whyHover:SetScript("OnEnter", function(self)
+    if not d.full or not truncated(d.why) then return end
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    for _, l in ipairs(d.full) do GameTooltip:AddLine(l[1], l[2], l[3], l[4], true) end
+    GameTooltip:Show()
+  end)
+  d.whyHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
   d.linkLabel = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-  d.linkLabel:SetPoint("BOTTOMLEFT", 16, 46)
+  d.linkLabel:SetPoint("LEFT", f, "BOTTOMLEFT", 16, LINK_BOTTOM + LINK_H / 2)
   d.linkLabel:SetText("Wowhead")
   d.link = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
-  d.link:SetSize(W - 100, 18)
+  d.link:SetSize(W - 100, LINK_H)
   d.link:SetPoint("LEFT", d.linkLabel, "RIGHT", 10, 0)
   d.link:SetAutoFocus(false)
   d.link:SetScript("OnEditFocusGained", function(self) self:HighlightText() end)

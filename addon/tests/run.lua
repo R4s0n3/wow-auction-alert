@@ -237,6 +237,54 @@ test("Fenster: /wahp öffnet, Verkaufen nach Gold sortiert, Suche, Taschen, Deta
   contains(ns.ui.details.why.text, "Verlangt von: Craftsman's Writ: Kiste")
 end)
 
+test("Fenster: Begründung hat einen festen Kasten über der Wowhead-Zeile, Rest im Tooltip", function()
+  local _, ns = fresh()
+  withData()
+  SlashCmdList.WAHP("")
+  ns.ui.catButtons.all:Click()
+  ns.ui.rows[2]:Click() -- die Kiste: Event, "Verlangt von" und Begründung
+  local d, f = ns.ui.details, WAHPFrame
+
+  -- Kasten: oben und unten am Fenster verankert, hängt also nicht an der Textlänge
+  local top, bottom = d.why.points.TOPLEFT, d.why.points.BOTTOMRIGHT
+  assert(top and bottom, "zwei Anker")
+  eq(top.rel, f, "oben am Fenster")
+  eq(bottom.rel, f, "unten am Fenster")
+  eq(bottom.relPoint, "TOPRIGHT")
+  -- Wowhead-Zeile: Mitte über dem unteren Rand, Abstände hier von oben gerechnet
+  local label = d.linkLabel.points.LEFT
+  eq(label.rel, f)
+  eq(label.relPoint, "BOTTOMLEFT")
+  local linkTop = f.height - (label.y + d.link.height / 2)
+  local linkBottom = f.height - (label.y - d.link.height / 2)
+  assert(-bottom.y + 4 <= linkTop, ("Begründung endet bei %d, Wowhead-Zeile beginnt bei %d"):format(-bottom.y, linkTop))
+  local scan = ns.ui.scanButton
+  local scanTop = f.height - (scan.points.BOTTOMRIGHT.y + scan.height)
+  assert(linkBottom <= scanTop, "Wowhead-Zeile über dem Scan-Knopf")
+  assert(top.y - bottom.y >= 6 * 13.3, "Platz für 6 Zeilen")
+  eq(d.why.maxLines, 6)
+
+  -- Kurzes zuerst: Event, dann "Verlangt von", die lange Begründung zuletzt
+  local text = d.why.text
+  local e, u, w = text:find("KI: Writs brechen ein", 1, true), text:find("Verlangt von: Craftsman's Writ: Kiste", 1, true), text:find("Händlerware ohne Abnehmer.", 1, true)
+  assert(e and u and w and e < u and u < w, "Reihenfolge: " .. text)
+
+  -- Tooltip mit allem nur, wenn der Text abgeschnitten ist
+  GameTooltip.lines, GameTooltip.shown = {}, false
+  d.why.IsTruncated = function() return false end
+  d.whyHover.scripts.OnEnter(d.whyHover)
+  eq(GameTooltip.shown, false, "passt komplett: kein Tooltip")
+  d.why.IsTruncated = function() return true end
+  d.whyHover.scripts.OnEnter(d.whyHover)
+  eq(GameTooltip.shown, true)
+  eq(GameTooltip.lines[1][1], "KI: Writs brechen ein")
+  eq(GameTooltip.lines[2][1], "Verlangt von: Craftsman's Writ: Kiste")
+  eq(GameTooltip.lines[3][1], "Händlerware ohne Abnehmer.")
+  eq(GameTooltip.lines[3][5], true, "Begründung wird umgebrochen")
+  d.whyHover.scripts.OnLeave(d.whyHover)
+  eq(GameTooltip.shown, false)
+end)
+
 test("Fenster: Kategorie-Leiste filtert, Fokus ist Standard, Wahl bleibt gespeichert", function()
   local H, ns = fresh()
   WAHP_DATA = { realm = "eu-alliance", generatedAt = os.time(), items = {

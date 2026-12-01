@@ -31,9 +31,36 @@ function Methods:SetTexture(t) self.texture = t end
 function Methods:Click(button)
   if self.scripts.OnClick then self.scripts.OnClick(self, button or "LeftButton") end
 end
+-- Anker und Größen merken, damit Tests das Layout nachrechnen können.
+-- SetPoint(p, x, y) | SetPoint(p, rel, x, y) | SetPoint(p, rel, relPoint, x, y)
+function Methods:SetPoint(point, a, b, c, d)
+  local rel, relPoint, x, y
+  if type(a) == "number" then
+    rel, relPoint, x, y = self.parent, point, a, b
+  elseif type(b) == "number" then
+    rel, relPoint, x, y = a, point, b, c
+  else
+    rel, relPoint, x, y = a or self.parent, b or point, c, d
+  end
+  self.points = self.points or {}
+  self.points[point] = { rel = rel, relPoint = relPoint, x = x or 0, y = y or 0 }
+end
+function Methods:ClearAllPoints() self.points = {} end
+function Methods:SetSize(w, h) self.width, self.height = w, h end
+function Methods:SetWidth(w) self.width = w end
+function Methods:SetHeight(h) self.height = h end
+function Methods:SetMaxLines(n) self.maxLines = n end
 local newObject
-function Methods:CreateFontString() return newObject("FontString") end
-function Methods:CreateTexture() return newObject("Texture") end
+function Methods:CreateFontString()
+  local o = newObject("FontString")
+  o.parent = self
+  return o
+end
+function Methods:CreateTexture()
+  local o = newObject("Texture")
+  o.parent = self
+  return o
+end
 
 local function noop() end
 newObject = function(kind)
